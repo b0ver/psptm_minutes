@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from uuid import uuid4
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app.db import Meeting, RecorderRoute, RecordingImport, Session
@@ -45,7 +46,8 @@ uvicorn.run(api.app,fd=int(os.environ['SOCKET']),log_level='critical',access_log
 """
 
 
-def test_concurrent_recorders(tmp_path):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_concurrent_recorders(tmp_path, interrupt):
     with ExitStack() as stack:
 
         def spawn(code, **env):
@@ -121,7 +123,7 @@ def test_concurrent_recorders(tmp_path):
             until = time.monotonic() + 15
             while time.monotonic() < until:
                 listing = client.get(path).raise_for_status().json()
-                if len(listing) == 4 and all(s["status"] == expected for s in listing):
+                if len(listing) == len(active) and all(s["status"] == expected for s in listing):
                     return
                 time.sleep(0.1)
             raise AssertionError("state_timeout")
@@ -131,13 +133,29 @@ def test_concurrent_recorders(tmp_path):
                 threads.map(lambda b: client.post(path, json=b).status_code, commands[:4])
             )
             assert results == [202] * 4
+            active = commands[:4]
             states("recording")
             assert client.post(path, json=commands[4]).status_code == 409
             assert client.post(path, json=commands[0]).json()["id"] == commands[0]["command_key"]
+            if interrupt:
+                # Abruptly lose only this test subprocess, leaving its durable state.
+                with Session() as s:
+                    lost = (
+                        s.scalars(select(RecorderRoute).where(RecorderRoute.slot == 2))
+                        .one()
+                        .session_id
+                    )
+                procs[2].kill()
+                procs[2].wait(timeout=5)
+                active = [b for b in active if b["command_key"] != lost]
+                states("recording")
+                assert client.get(path + "/" + lost).status_code == 503
+                assert client.post(path, json=commands[4]).status_code == 409
+                assert (tmp_path / "2" / lost / "state.json").exists()
             stops = list(
                 threads.map(
                     lambda b: client.post(path + "/" + b["command_key"] + "/stop").status_code,
-                    commands[:4],
+                    active,
                 )
             )
             assert stops == [202] * 4
@@ -145,11 +163,14 @@ def test_concurrent_recorders(tmp_path):
         with Session() as s:
             routes = list(s.scalars(select(RecorderRoute)))
             assert len(routes) == 4 and {r.slot for r in routes} == {1, 2, 3, 4}
-            assert not any(r.active for r in routes)
+            assert {r.slot for r in routes if r.active} == ({2} if interrupt else set())
             receipts = list(s.scalars(select(RecordingImport)))
-            assert len(receipts) == 4 and len({r.recording_sha256 for r in receipts}) == 4
+            assert len(receipts) == len(active) == len({r.recording_sha256 for r in receipts})
             for row in routes:
                 receipt = s.get(RecordingImport, row.session_id)
+                if row.active:
+                    assert receipt is None
+                    continue
                 assert receipt.complete
                 m = s.get(Meeting, receipt.meeting_id)
                 assert m.status == "queued"

@@ -140,7 +140,7 @@ def test_four_imports_one_worker(agents, client):
     for i, body in enumerate(bodies, 1):
         sid = body["command_key"]
 
-        def upload():
+        def upload(sid=sid, i=i):
             return client.post(
                 "/api/meetings",
                 data={"title": "synthetic", "import_session": sid},
@@ -208,6 +208,7 @@ def test_disabled_and_invalid_config(monkeypatch):
 
 def test_additive_schema_in_isolated_namespace():
     from pathlib import Path
+
     from sqlalchemy import inspect
 
     ddl = Path("/app/scripts/ops/migrations/four_recorders.sql").read_text()
