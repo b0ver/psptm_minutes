@@ -1,7 +1,7 @@
 {
   "revision": "4723f3ceff6d4b01f5b5cec1f2df9f95fd692647",
   "platform": "linux/amd64",
-  "stage": "isolated_two_room_capture",
+  "stage": "isolated_four_room_capture_and_analysis",
   "production_deployed": false,
   "registry_manifest": null,
   "local_image_ids": {
@@ -44,7 +44,12 @@
     "temporary_files_cleanup": "verified_after_uid_retry"
   },
   "offline_upgrade_drill": {
-    "path": ["28bd3d7", "4723f3c", "28bd3d7", "4723f3c"],
+    "path": [
+      "28bd3d7",
+      "4723f3c",
+      "28bd3d7",
+      "4723f3c"
+    ],
     "concurrent_starts": 4,
     "fifth_http_status": 409,
     "rollback_read": 5,
@@ -57,20 +62,50 @@
   "two_room_live": {
     "api_starts": 2,
     "minimum_overlap_seconds": 180,
-    "observed_other_participant": [true, false],
-    "chunks_before_first_stop": [18, 18],
-    "chunks_before_second_stop": [19, 20],
-    "final_chunks": [19, 21],
+    "observed_other_participant": [
+      true,
+      false
+    ],
+    "chunks_before_first_stop": [
+      18,
+      18
+    ],
+    "chunks_before_second_stop": [
+      19,
+      20
+    ],
+    "final_chunks": [
+      19,
+      21
+    ],
     "distinct_files_verified": 2,
     "complete_receipts": 2,
     "idle_slots_at_end": 4,
     "stop_method": "individual_api_stop",
-    "stt_attempts": [1, 1],
-    "sequential_gpu_stt_seconds": [2.3, 1.8],
-    "decoded_seconds": [186.0, 201.48],
-    "checkpoint_parts_verified": [19, 21],
-    "speech_seconds_detected": [0, 0],
-    "stt_errors": ["empty_transcript", "empty_transcript"],
+    "stt_attempts": [
+      1,
+      1
+    ],
+    "sequential_gpu_stt_seconds": [
+      2.3,
+      1.8
+    ],
+    "decoded_seconds": [
+      186.0,
+      201.48
+    ],
+    "checkpoint_parts_verified": [
+      19,
+      21
+    ],
+    "speech_seconds_detected": [
+      0,
+      0
+    ],
+    "stt_errors": [
+      "empty_transcript",
+      "empty_transcript"
+    ],
     "report_rows_failed": 10,
     "nonempty_reports": 0,
     "semantic_acceptance": "not_run",
@@ -78,22 +113,40 @@
   },
   "voice_repeat": {
     "new_imports": 2,
-    "attempts": [1, 1],
-    "duration_seconds": [191.1, 191.22],
-    "detected_speech_seconds": [47.33, 0],
-    "sequential_gpu_stt_seconds": [11.4, 1.7],
-    "transcript_segments": [8, 0],
-    "ready_reports": [5, 0],
+    "attempts": [
+      1,
+      1
+    ],
+    "duration_seconds": [
+      191.1,
+      191.22
+    ],
+    "detected_speech_seconds": [
+      47.33,
+      0
+    ],
+    "sequential_gpu_stt_seconds": [
+      11.4,
+      1.7
+    ],
+    "transcript_segments": [
+      8,
+      0
+    ],
+    "ready_reports": [
+      5,
+      0
+    ],
     "second_error": "empty_transcript",
     "two_speakers_in_separate_rooms_verified": false
   },
   "pending": [
     "live_removal_and_release_with_neighbor_recording",
-    "independent_speech_markers_in_both_rooms",
-    "real_room_counter_semantics_and_four_simultaneous_rooms",
-    "real_sequential_speech_recognition_and_delivery_for_four_meetings",
     "release_ci_and_published_digests",
-    "managed_staging_upgrade_and_complete_rollback"
+    "managed_staging_upgrade_and_complete_rollback",
+    "operator_controls_and_telegram_delivery",
+    "separate_event_and_task_dates_and_preserve_assignee",
+    "long_concurrent_call_load"
   ],
   "source_files_verified": {
     "runtime": 66,
@@ -123,5 +176,50 @@
         "status": "passed"
       }
     }
+  },
+  "four_room_live": {
+    "fixture": "synthetic_repeated_speech_real_telemost",
+    "entry": "dispatcher_api",
+    "parallel_recorders": 4,
+    "reconnected_speakers": 4,
+    "known_empty_seconds": [
+      121,
+      122,
+      120,
+      122
+    ],
+    "complete_unique_imports": 4,
+    "final_seconds": [
+      163.4,
+      150.1,
+      157.1,
+      164.3
+    ],
+    "own_reference_correlation": [
+      0.621,
+      0.59,
+      0.67,
+      0.738
+    ],
+    "max_other_correlation": 0.377,
+    "stt_seconds": [
+      6.2,
+      6.2,
+      2.0,
+      1.9
+    ],
+    "stt_attempts": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "report_model": "qwen3.5:9b",
+    "report_model_digest": "6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7",
+    "nonempty_ready_reports": 20,
+    "expected_task_owner_and_deadline_matches": 3,
+    "unexpected_event_date_case": 3,
+    "telegram_delivery_tested": false,
+    "production_deployed": false
   }
 }
