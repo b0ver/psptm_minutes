@@ -15,5 +15,6 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock && useradd 
 COPY integrations/telemost ./
 RUN cp certs/russian_trusted_root_ca.crt /usr/local/share/ca-certificates/telemost-root.crt && update-ca-certificates && mkdir /agent/nssdb && certutil -N -d sql:/agent/nssdb --empty-password && certutil -A -d sql:/agent/nssdb -n 'Telemost Russian Trusted Root CA' -t 'C,,' -i certs/russian_trusted_root_ca.crt && chown -R recorder:recorder /agent/nssdb
 RUN python -m py_compile service.py && python -c "import wave; w=wave.open('/agent/silence.wav','wb'); w.setparams((1,2,48000,0,'NONE','none')); w.writeframes(bytes(96000)); w.close()"
+RUN mkdir -p /data/telemost && chown recorder:recorder /data /data/telemost
 USER recorder
 CMD ["uvicorn", "service:app", "--host", "0.0.0.0", "--port", "8090", "--no-access-log"]

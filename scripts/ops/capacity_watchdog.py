@@ -238,15 +238,25 @@ def second_recorder_idle():
 
 
 def production_idle():
-    for name, service in ((API, 'api'), (AGENT, 'telemost-agent')):
+    expected = (inspect(API).get('labels') or {}).get('org.psptm.recorders', '1')
+    if expected not in ('1', '4'):
+        raise Refused('production_probe_unavailable')
+    agents = [(AGENT, 'telemost-agent')] + [
+        (f'psptm-minutes-telemost-agent-{n}-1', f'telemost-agent-{n}')
+        for n in range(2, int(expected)+1)]
+    for name, service in [(API, 'api'), *agents]:
         row = inspect(name)
         labels = row.get('labels') or {}
         if (not row['running'] or row['health'] != 'healthy'
                 or labels.get('com.docker.compose.project') != 'psptm-minutes'
-                or labels.get('com.docker.compose.service') != service):
+                or labels.get('com.docker.compose.service') != service
+                or labels.get('org.psptm.recorders','1') != expected):
             raise Refused('production_probe_unavailable')
     counts = json.loads(command(['docker', 'exec', API, 'python', '-B', '-c', QUEUE_PROBE]))
-    sessions = json.loads(command(['docker', 'exec', AGENT, 'python', '-B', '-c', AGENT_PROBE]))
+    blocked = []
+    for name, _ in agents:
+        sessions = json.loads(command(['docker', 'exec', name, 'python', '-B', '-c', AGENT_PROBE]))
+        blocked.append(sessions['blocked'])
     lab = inspect(LAB)
     labels = lab.get('labels') or {}
     if (not lab['running'] or labels.get('com.docker.compose.project') != 'ml-school'
@@ -257,7 +267,7 @@ def production_idle():
         raise Refused('lab_probe_unavailable')
     if set(counts) != {'meetings', 'meeting_analysis', 'meeting_reports', 'queued_meetings', 'queued_analysis'}:
         raise Refused('production_probe_unavailable')
-    values = list(counts.values()) + [sessions['blocked']] + list(lab_counts.values())
+    values = list(counts.values()) + blocked + list(lab_counts.values())
     if any(type(value) is not int or value < 0 for value in values):
         raise Refused('production_probe_unavailable')
     if any(values):

@@ -1,0 +1,31 @@
+# Candidate only. Merge after compose.yaml and compose.telemost.yaml.
+# All four share the recorder image, never its audio state.
+x-pool: &pool
+  environment: {MINUTES_RECORDERS: "4"}
+  labels: {org.psptm.recorders: "4"}
+x-recorder: &recorder
+  extends: {file: compose.telemost.yaml, service: telemost-agent}
+  labels: {org.psptm.recorders: "4"}
+services:
+  api: *pool
+  telegram: *pool
+  calendar-scheduler: *pool
+  telemost-agent:
+    environment: {MINUTES_SLOT: "1"}
+    labels: {org.psptm.recorders: "4"}
+  telemost-agent-2:
+    <<: *recorder
+    environment: {MINUTES_SLOT: "2"}
+    volumes: [recorder2:/data]
+  telemost-agent-3:
+    <<: *recorder
+    environment: {MINUTES_SLOT: "3"}
+    volumes: [recorder3:/data]
+  telemost-agent-4:
+    <<: *recorder
+    environment: {MINUTES_SLOT: "4"}
+    volumes: [recorder4:/data]
+volumes:
+  recorder2:
+  recorder3:
+  recorder4:

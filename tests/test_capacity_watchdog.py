@@ -418,3 +418,28 @@ def test_missing_second_recorder_configuration_refuses_admission(monkeypatch):
     monkeypatch.setattr(cw, 'inspect', lambda name: pytest.fail('must refuse before inspection'))
     with pytest.raises(cw.Refused, match='^second_recorder_unavailable$'):
         cw.second_recorder_idle()
+
+
+def test_pool_detects_fourth_busy_recorder(monkeypatch):
+    seen = []
+    def inspect(name):
+        service = 'api' if name == cw.API else name.removeprefix('psptm-minutes-').removesuffix('-1')
+        if name == cw.LAB:
+            return dict(running=True, labels={'com.docker.compose.project': 'ml-school',
+                                             'com.docker.compose.service': 'lab-worker'})
+        return dict(running=True, health='healthy', labels={
+            'com.docker.compose.project':'psptm-minutes','com.docker.compose.service':service,
+            'org.psptm.recorders':'4'})
+    def probe(argv):
+        if argv[2]==cw.API:
+            return json.dumps(dict(meetings=0,meeting_analysis=0,meeting_reports=0,
+                                   queued_meetings=0,queued_analysis=0))
+        if argv[2]==cw.LAB:
+            return '{"queued":0,"running":0,"unknown":0}'
+        seen.append(argv[2])
+        return json.dumps({'blocked':int(argv[2].endswith('agent-4-1'))})
+    monkeypatch.setattr(cw,'inspect',inspect)
+    monkeypatch.setattr(cw,'command',probe)
+    with pytest.raises(cw.Refused,match='production_busy'):
+        cw.production_idle()
+    assert len(set(seen))==4
