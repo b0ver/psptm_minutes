@@ -103,5 +103,6 @@ def test_production_admission_includes_recap_priority(monkeypatch):
     def busy(): raise cw.Refused('recap_busy')
     monkeypatch.setattr(cw, 'inspect', inspect)
     monkeypatch.setattr(cw, 'command', command)
+    monkeypatch.setattr(cw, 'second_recorder_idle', lambda: None)
     monkeypatch.setattr(cw, 'recap_idle', busy)
     with pytest.raises(cw.Refused, match='recap_busy'): cw.production_idle()

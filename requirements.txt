@@ -18,4 +18,4 @@ urllib3==2.8.0
 certifi==2026.10.19
 
 # Security pin for the transitive model-cache dependency.
-filelock==4.2.1
+filelock==4.3.0

@@ -4,11 +4,7 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 project=psptm-minutes-staging-smoke
-if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ] ||
-   [ -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")" ]; then
-  echo 'staging_smoke_existing_resources_refused' >&2
-  exit 1
-fi
+python3 -B "$repo/scripts/ops/empty_project.py" "$project"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/minutes-staging-smoke.XXXXXX")
 compose() {
   docker compose --env-file "$scratch/staging.env" -p "$project" \
@@ -22,7 +18,6 @@ cleanup() {
   if [ "$result" = 0 ]; then rm -rf "$scratch"; else echo 'staging_smoke_failed_private_diagnostics_retained' >&2; fi
   exit "$result"
 }
-trap cleanup EXIT
 revision=$(git -C "$repo" rev-parse HEAD)
 docker build --target runtime --label "org.opencontainers.image.revision=$revision" \
   --iidfile "$scratch/image-id" "$repo" > "$scratch/build.log" 2>&1
@@ -41,5 +36,8 @@ shutil.copyfile(repo / 'compose.staging-smoke.yaml', root / 'compose.staging-smo
                                  '\nSTAGING_SECRETS_DIR=' + str(folder) + '\n')
 PY
 compose config --quiet
+# A build can take minutes. Recheck before taking responsibility for cleanup.
+python3 -B "$repo/scripts/ops/empty_project.py" "$project"
+trap cleanup EXIT
 compose up -d --no-build --wait api > "$scratch/start.log" 2>&1
 python3 "$repo/scripts/ops/staging_smoke_probe.py" --root "$scratch"

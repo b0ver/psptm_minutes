@@ -158,29 +158,42 @@ def poll_interface(bot,allow_all,allowed_users):
             except DeliveryError:pass
 
 
-def dispatch_interface(bot):
+def dispatch_interface(bot, allowed_users=None):
+    from app import telegram_results
+    from app.telegram_ui import owned
     from app.db import TelegramEvent,TelegramUser,TelegramCard
     with Session.begin() as s:
         e=s.scalar(select(TelegramEvent).where(TelegramEvent.status=='pending',TelegramEvent.next_attempt<=now()).order_by(TelegramEvent.id).with_for_update(skip_locked=True).limit(1))
         if not e:return False
         user=s.get(TelegramUser,e.user_id)
         if not user or not user.active:e.status='cancelled';return True
-        if str(e.payload.get('chat_id'))!=user.chat_id:e.status='failed';return True
+        if allowed_users is not None and e.user_id not in allowed_users:
+            e.status='cancelled';return True
+        if str(e.payload.get('chat_id'))!=user.chat_id or user.chat_id!=e.user_id:
+            e.status='failed';return True
+        if e.card_id and not owned(s,e.user_id,'session',e.card_id):
+            e.status='cancelled';return True
+        method=e.method
         if e.method=='sendDocument':
             from app.telegram_exports import document
             try:
                 filename,content=document(s,e.user_id,e.payload['meeting_id'],e.payload['section'])
                 outgoing={'chat_id':user.chat_id,'_document':(filename,content)}
             except (ValueError,KeyError):e.status='failed';return True
+        elif e.method in {'brief','options'}:
+            try:outgoing=telegram_results.outgoing(s,e)
+            except (ValueError,KeyError):e.status='failed';return True
+            method='sendMessage'
         else:outgoing=e.payload
         e.attempts+=1
         try:
-            try:result=bot.call(e.method,outgoing)
+            try:result=bot.call(method,outgoing)
             except DeliveryError as error:
-                if error.code!='message_unavailable':raise
+                if error.code!='message_unavailable' or method!='editMessageText':raise
                 payload={k:v for k,v in e.payload.items() if k!='message_id'}
                 result=bot.call('sendMessage',payload)
             e.status='sent'
+            if e.method=='brief':telegram_results.after_brief(s,e)
             if e.card_id:
                 card=s.get(TelegramCard,e.card_id)
                 if card and card.user_id==e.user_id:
@@ -196,16 +209,22 @@ def dispatch_interface(bot):
         return True
 
 
-def dispatch_owned_action(bot):
+def dispatch_owned_action(bot, allowed_users=None):
+    from app.telegram_ui import owned
     from app.db import TelegramResource,TelegramUser,Action
     with Session.begin() as s:
         row=s.execute(select(Outbox,TelegramUser).join(Action,Action.id==Outbox.action_id)
             .join(TelegramResource,(TelegramResource.kind=='meeting') & (TelegramResource.resource_id==Action.meeting_id))
             .join(TelegramUser,TelegramUser.user_id==TelegramResource.user_id)
-            .where(Outbox.status=='pending',Outbox.next_attempt<=now(),TelegramUser.active.is_(True))
+            .where(Outbox.status=='pending',Outbox.next_attempt<=now(),TelegramUser.active.is_(True),
+                   Action.status.in_(['approved','in_progress']),Action.version==Outbox.version)
             .order_by(Outbox.id).with_for_update(of=Outbox,skip_locked=True).limit(1)).first()
         if not row:return False
-        o,user=row;o.attempts+=1
+        o,user=row
+        if (user.chat_id!=user.user_id or (allowed_users is not None and user.user_id not in allowed_users)
+                or not owned(s,user.user_id,'meeting',s.get(Action,o.action_id).meeting_id)):
+            o.status='cancelled';return True
+        o.attempts+=1
         try:
             result=bot.call('sendMessage',{'chat_id':user.chat_id,'text':o.payload[:4000],
                 'reply_markup':{'inline_keyboard':[[
@@ -223,21 +242,29 @@ def dispatch_owned_action(bot):
         return True
 
 
-def background(bot,stopped):
+def background(bot,stopped,allowed_users=None):
     from app.telegram_ui import command_one,watch_cards
     from app.telegram_stats import dispatch as dispatch_stats
     with httpx.Client(timeout=20,trust_env=False,follow_redirects=False) as client:
         while not stopped.is_set():
             stage='commands'
             try:
-                command_one(client)
+                command_one(client,allowed_users)
+                from app.recording_supervision import watch
+                stage='supervision';watch(client)
                 stage='cards';watch_cards(client)
                 from app.recovery_notifications import watch_recovery_notifications
                 stage='recovery';watch_recovery_notifications(client)
+                from app.telegram_live import check_notifications
+                from app.telegram_results import promote_files
+                stage='notifications'
+                with Session.begin() as s:
+                    check_notifications(s)
+                    promote_files(s)
                 stage='interface'
                 for _ in range(5):
-                    if not dispatch_interface(bot):break
-                stage='actions';dispatch_owned_action(bot)
+                    if not dispatch_interface(bot,allowed_users):break
+                stage='actions';dispatch_owned_action(bot,allowed_users)
                 stage='stats';dispatch_stats(bot)
                 stopped.wait(2)
             except Exception as error:
@@ -258,7 +285,7 @@ def main():
     with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
         if not conn.scalar(text('SELECT pg_try_advisory_lock(:key)'),{'key':DISPATCHER_LOCK}):
             log.error('dispatcher_already_active');return
-        stopped=threading.Event();worker=threading.Thread(target=background,args=(bot,stopped),daemon=True);worker.start()
+        stopped=threading.Event();worker=threading.Thread(target=background,args=(bot,stopped,None if allow_all else allowed),daemon=True);worker.start()
         try:
             while True:
                 conn.execute(text('SELECT 1'))

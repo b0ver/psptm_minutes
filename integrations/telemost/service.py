@@ -8,8 +8,10 @@ import shutil
 import time
 try:
     from .stale_capture_watchdog import StaleCaptureWatchdog
+    from .known_empty import KnownEmpty
 except ImportError:
     from stale_capture_watchdog import StaleCaptureWatchdog
+    from known_empty import KnownEmpty
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -39,6 +41,7 @@ DATA = Path(os.environ.get('AGENT_DATA_DIR', '/data/telemost'))
 API = os.environ.get('MINUTES_API_URL', 'http://api:8080')
 NATIVE_DOWNLOAD_TIMEOUT_SECONDS = 90
 UI_PROBE_TIMEOUT_SECONDS = 120
+RECORDING_POLL_SECONDS = 3
 sessions, stops, tasks = {}, {}, {}
 capture_watchdogs = {}
 recovery_gate = None
@@ -98,7 +101,7 @@ def persist(sid, **updates):
 
 def public(sid):
     s = sessions[sid]
-    return {k: s.get(k) for k in ['id', 'title','title_source','camera_off', 'status', 'error_code', 'created_at', 'updated_at', 'recording_started_at', 'duration_minutes', 'meeting_id', 'bytes', 'has_preview', 'end_reason', 'recording_complete', 'chunks', 'checkpoint_bytes', 'last_checkpoint_at', 'capture_health', 'recovered_audio_seconds', 'retryable', 'native_rotations', 'capture_discontinuities', 'recording_issue', 'chat_control_available', 'native_export_warning', 'native_files_expected', 'native_files_saved', 'rotation_error_code', 'rotation_elapsed_seconds', 'recovery_pending', 'recovery_event']}
+    return {k: s.get(k) for k in ['id', 'title','title_source','camera_off', 'status', 'error_code', 'created_at', 'updated_at', 'recording_started_at', 'duration_minutes', 'meeting_id', 'bytes', 'has_preview', 'end_reason', 'recording_complete', 'chunks', 'checkpoint_bytes', 'last_checkpoint_at', 'capture_health', 'recovered_audio_seconds', 'retryable', 'native_rotations', 'capture_discontinuities', 'recording_issue', 'chat_control_available', 'native_export_warning', 'native_files_expected', 'native_files_saved', 'rotation_error_code', 'rotation_elapsed_seconds', 'recovery_pending', 'recovery_event', 'import_http_status']}
 
 
 @asynccontextmanager
@@ -198,13 +201,90 @@ async def stop(sid: str):
     return public(sid)
 
 
+@app.post('/sessions/{sid}/cancel-entry', status_code=202)
+async def cancel_entry(sid: UUID):
+    """Only abort admission. An already joined guest must never be stopped here."""
+    sid = str(sid)
+    state = sessions.get(sid)
+    if not state:
+        raise HTTPException(404, 'session_not_found')
+    task, signal = tasks.get(sid), stops.get(sid)
+    if (state.get('id') != sid or state.get('status') not in {'starting', 'opening', 'preparing', 'waiting_host'}
+            or state.get('recording_started_at') is not None or state.get('recovery_pending')
+            or state.get('meeting_id') or not task or task.done() or not signal or signal.is_set()):
+        raise HTTPException(409, 'entry_no_longer_pending')
+    # No await between checking the phase and cancelling the exact task. It may
+    # not have reached its own finally block if cancelled during its first tick.
+    def cleanup(finished):
+        if tasks.get(sid) is finished:
+            tasks.pop(sid, None)
+            stops.pop(sid, None)
+    task.add_done_callback(cleanup)
+    signal.set()
+    task.cancel()
+    persist(sid, status='cancelled', error_code='cancelled_before_recording')
+    return public(sid)
+
+
+def _unsubmitted_partial(sid):
+    state = sessions.get(sid)
+    if not state:
+        raise HTTPException(404, 'session_not_found')
+    name = state.get('recording_file')
+    if (state.get('id') != sid or state.get('status') != 'partial_saved'
+            or state.get('recording_complete') is not False or state.get('meeting_id')
+            or state.get('recovery_pending') or state.get('repair_requested') or sid in tasks
+            or not isinstance(name, str) or not name or Path(name).name != name):
+        raise HTTPException(409, 'partial_unavailable')
+    file = DATA / sid / name
+    if (file.parent.is_symlink() or file.is_symlink() or not file.is_file() or file.stat().st_size == 0
+            or (file.parent / 'import-manifest.json').exists()):
+        raise HTTPException(409, 'partial_unavailable')
+    return file
+
+
+@app.post('/sessions/{sid}/accept-partial', status_code=202)
+async def accept_partial(sid: UUID):
+    """Accept only a first import of a recovered fragment, never retry a prior import."""
+    sid = str(sid)
+    file = _unsubmitted_partial(sid)
+    try:
+        async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
+            receipt = await client.get(API + '/api/recording-imports/' + sid)
+        if receipt.status_code == 200:
+            raise HTTPException(409, 'recording_already_imported')
+        # A missing route on a mismatched API is not proof of an absent receipt.
+        if receipt.status_code != 404 or receipt.json() != {'detail': 'Импорт пока не найден'}:
+            raise HTTPException(503, 'receipt_unavailable')
+    except (httpx.RequestError, ValueError):
+        raise HTTPException(503, 'receipt_unavailable') from None
+
+    async def work():
+        try:
+            # The existing importer rechecks the receipt and always uses this same key.
+            await import_recording(sid, file, complete=False)
+        except Exception:
+            # Keep the fragment and prevent another acceptance after an uncertain send.
+            persist(sid, status='upload_uncertain', error_code='upload_result_unknown', retryable=False)
+        finally:
+            tasks.pop(sid, None)
+
+    # Revalidate after the last network await. The phase check and task claim
+    # are synchronous on this agent's event loop, even for simultaneous clicks.
+    if _unsubmitted_partial(sid) != file:
+        raise HTTPException(409, 'partial_changed')
+    persist(sid, status='uploading', error_code=None)
+    tasks[sid] = asyncio.create_task(work())
+    return public(sid)
+
+
 @app.post('/sessions/{sid}/import', status_code=202)
 async def retry_import(sid: str):
     if sid not in sessions:
         raise HTTPException(404, 'Сессия не найдена')
     if sid in tasks:
         raise HTTPException(409, 'Импорт уже выполняется')
-    if sessions[sid]['status'] not in {'partial_saved', 'upload_uncertain'}:
+    if sessions[sid]['status'] not in {'partial_saved', 'upload_uncertain'} and not (sessions[sid]['status']=='failed' and sessions[sid].get('error_code')=='recording_import_rejected'):
         raise HTTPException(409, 'Нет сохранённой записи для импорта')
     file = DATA / sid / sessions[sid].get('recording_file', 'recording.webm')
     if not file.is_file():
@@ -321,6 +401,13 @@ async def import_recording(sid, file, complete=True):
     with file.open('rb') as source:
         for block in iter(lambda: source.read(1024 * 1024), b''):
             digest.update(block)
+    atomic(DATA / sid / 'import-manifest.json', json.dumps({
+        'version':1,'recording_file':file.name,'recording_sha256':digest.hexdigest(),
+        'bytes':file.stat().st_size,'recording_complete':complete,
+        'request_sha256':request_digest,'import_session':sid,
+        'native_files_expected':state.get('native_files_expected'),
+        'native_files_saved':state.get('native_files_saved'),
+    },sort_keys=True).encode())
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10), trust_env=False, follow_redirects=False) as client:
         for attempt in range(3):
             try:
@@ -345,7 +432,8 @@ async def import_recording(sid, file, complete=True):
                 return
             except httpx.HTTPStatusError as error:
                 if error.response.status_code < 500 and error.response.status_code != 429:
-                    persist(sid, status='failed', error_code='recording_import_rejected', retryable=False)
+                    persist(sid, status='failed', error_code='recording_import_rejected', retryable=True,
+                            import_http_status=error.response.status_code)
                     return
             except (httpx.RequestError, ValueError, KeyError):
                 pass
@@ -374,12 +462,19 @@ async def capture_preview(page, sid):
         pass
 
 
+def known_empty_enabled():
+    # Independently opt in only after live UI authority acceptance.
+    return os.getenv('MINUTES_KNOWN_EMPTY_ENABLED', '0') == '1'
+
+
 async def run(sid):
     from playwright.async_api import async_playwright, TimeoutError as PWTimeout
     state, stop = sessions[sid], stops[sid]
     browser, page, driver, promo_task = None, None, None, None
     phase = 'browser'
     capture_watchdog = StaleCaptureWatchdog(time.monotonic())
+    known_empty = KnownEmpty()
+    auto_leave_enabled = known_empty_enabled()
     capture_watchdogs[sid] = capture_watchdog
     try:
         driver = await async_playwright().start()
@@ -412,6 +507,8 @@ async def run(sid):
         await context.add_init_script(path=str(Path(__file__).with_name('checkpoint.js')))
         await context.add_init_script(path=str(Path(__file__).with_name('meeting_observer.js')))
         await context.add_init_script(path=str(Path(__file__).with_name('lifecycle.js')))
+        if auto_leave_enabled:
+            await context.add_init_script(path=str(Path(__file__).with_name('known_empty.js')))
         # Only synthetic devices exist in the container; host devices are not mounted.
         await context.grant_permissions(['microphone', 'camera'])
         page = context.pages[0] if context.pages else await context.new_page()
@@ -588,7 +685,7 @@ async def run(sid):
                 end_reason = state['observed_end_reason']
                 break
             try:
-                await asyncio.wait_for(stop.wait(), timeout=3)
+                await asyncio.wait_for(stop.wait(), timeout=RECORDING_POLL_SECONDS)
                 break
             except asyncio.TimeoutError:
                 pass
@@ -612,12 +709,18 @@ async def run(sid):
                     # A missing toolbar can be a reconnect or a new frame. It is not
                     # a reason to disconnect our guest or infer the end of a call.
                     if not await leave.is_visible():
+                        known_empty.reset()
                         current = next((child for child in page.frames if '/private-join/' in child.url), None)
                         if current:
                             frame = current
                             leave = frame.get_by_role('button', name=CONTROLS['leave'], exact=True)
                         persist(sid, capture_health='ui_unavailable')
                         continue
+                    if auto_leave_enabled:
+                        occupancy = await frame.evaluate('() => window.__agentArmOccupancy?.() || {}')
+                        if known_empty.observe(occupancy, time.monotonic()):
+                            end_reason = 'known_empty_120s'
+                            break
                     capture_watchdog.ui_seen(time.monotonic())
                     await mute_devices([frame], require_camera=False)
                     try:
@@ -689,6 +792,7 @@ async def run(sid):
                             persist(sid, native_rotations=rotations, capture_health='healthy')
             except Exception:
                 # Temporary UI/metadata errors must not close a live browser.
+                known_empty.reset()
                 persist(sid, capture_health='ui_unavailable')
         phase = 'finalization'
         try:

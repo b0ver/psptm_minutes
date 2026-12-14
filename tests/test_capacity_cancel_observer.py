@@ -147,6 +147,8 @@ def test_stale_or_invalid_measurement_timestamp_refuses(measured):
 
 def test_partial_evidence_survives_failure_and_existing_receipt_not_overwritten(tmp_path, monkeypatch, capsys):
     lock = tmp_path / 'lock'; lock.touch()
+    gpu = tmp_path / 'gpu.lock'; gpu.touch()
+    monkeypatch.setattr(obs.cw, 'GPU_LOCK', gpu)
     monkeypatch.setattr(sys, 'argv', ['observer', str(tmp_path / 'job.json')])
     monkeypatch.setattr(obs.cw, 'load_job', lambda p: {'_path': p, 'run_id': 'synthetic', 'lab_lock': str(lock)})
     def fail(job, rows):

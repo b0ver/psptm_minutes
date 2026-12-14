@@ -39,7 +39,16 @@ def seed(status='recording', **fields):
 
 
 def click(sid, op='stop_yes', number=1):
-    with Session.begin() as s: return ui.handle(s, update(number,sid,op),False,{'101'})
+    if op=='stop_yes':
+        click(sid,'stop',number)
+        with Session() as s:
+            payload=s.scalar(select(TelegramEvent).where(TelegramEvent.event_key=='update:'+str(number))).payload
+            op,sid=payload['reply_markup']['inline_keyboard'][0][0]['callback_data'].rsplit(':',1)
+        assert op=='v2:confirm'
+        u=update(number+1,sid)
+        u['callback_query']['data']=op+':'+sid
+    else:u=update(number,sid,op)
+    with Session.begin() as s:return ui.handle(s,u,False,{'101'})
 
 
 def due():
@@ -65,7 +74,7 @@ def test_confirmation_names_selected_meeting_status_age_and_exact_target():
     assert 'Длительность: 5 мин.' in payload['text']
     assert 'встреча закончилась' in payload['text']
     assert 'обработать сохраненное' in payload['text']
-    assert payload['reply_markup']['inline_keyboard'][0][0]['callback_data']=='v1:stop_yes:'+sid
+    assert payload['reply_markup']['inline_keyboard'][0][0]['callback_data'].startswith('v2:confirm:')
 
 
 def test_404_keeps_unknown_outcome_and_retries_only_the_same_stop():
@@ -164,15 +173,21 @@ def test_late_poll_does_not_overwrite_newer_stop_response():
 
 
 def test_duplicate_update_filtered_and_distinct_clicks_keep_exact_target():
-    sid,_=seed(); bot=Bot([update(1,sid,'stop_yes')])
-    poll_interface(bot,False,{'101'}); poll_interface(bot,False,{'101'})
+    sid,_=seed(); bot=Bot([update(1,sid,'stop')])
+    poll_interface(bot,False,{'101'})
+    with Session() as s: yes=s.scalar(select(TelegramEvent)).payload['reply_markup']['inline_keyboard'][0][0]['callback_data']
+    for number in [2,2,3,4]:
+        u=update(number,sid,'stop_yes')
+        if number!=4:u['callback_query']['data']=yes
+        bot.updates=[u]
+        poll_interface(bot,False,{'101'})
     with Session() as s: assert s.scalar(select(func.count()).select_from(TelegramCommand))==1
-    bot.updates=[update(2,sid,'stop_yes')]; poll_interface(bot,False,{'101'}); paths=[]
+    paths=[]
     def respond(request):
         paths.append(request.url.path); return httpx.Response(202,json={'id':sid,'status':'stopping'})
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        assert ui.command_one(client); assert ui.command_one(client); assert not ui.command_one(client)
-    assert paths==['/api/telemost/sessions/'+sid+'/stop']*2
+        assert ui.command_one(client); assert not ui.command_one(client)
+    assert paths==['/api/telemost/sessions/'+sid+'/stop']
 
 
 def test_foreign_or_disallowed_confirmation_never_enqueues_stop():
@@ -195,8 +210,8 @@ def test_partial_unknown_queued_and_ready_remain_distinct():
         partial,markup=ui.card_view(s,'101',{'id':sid,'status':'partial_saved','recording_complete':False})
         unknown,_=ui.card_view(s,'101',{'id':sid,'status':'upload_uncertain'})
     assert 'В очереди на транскрибацию' in queued and 'Транскрипт готов' not in queued
-    assert 'Неполная запись' in partial and ':retry:' in json.dumps(markup)
-    assert 'передачу нужно повторить' in unknown
+    assert 'Неполная запись' in partial and ':liveimport:' in json.dumps(markup) and ':retry:' not in json.dumps(markup)
+    assert 'Подтверждения импорта пока нет' in unknown
     with Session.begin() as s: s.get(Meeting,mid).status='ready'
     with Session() as s: ready,_=ui.card_view(s,'101',{'id':sid,'status':'uploaded','meeting_id':mid})
     assert 'Транскрипт готов' in ready

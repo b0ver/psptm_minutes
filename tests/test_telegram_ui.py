@@ -5,7 +5,7 @@ from uuid import uuid4
 import httpx
 from sqlalchemy import select,func,text
 
-from app.db import (Session,Meeting,Action,Outbox,TelegramUser,TelegramResource,TelegramDialog,
+from app.db import (Session,Meeting,Action,Outbox,RecordingImport,TelegramUser,TelegramResource,TelegramDialog,
                     TelegramCommand,TelegramEvent,TelegramCard,BotCursor,now)
 from app import telegram_ui as ui
 from app.telegram import poll_interface,dispatch_interface,dispatch_owned_action,DeliveryError,telegram_token
@@ -77,9 +77,9 @@ def test_link_confirmation_owned_launch_is_durable_and_not_repeatable(client):
     with Session() as s:
         d=s.get(TelegramDialog,'101');revision=d.revision
         assert s.scalar(select(func.count()).select_from(TelegramCommand))==0
-    bot.updates=[update(101,number=2,callback='v1:launch:'+revision)]
+    bot.updates=[update(101,number=2,callback='v2:launch:'+revision)]
     poll_interface(bot,True,set());poll_interface(bot,True,set())
-    apply(update(101,number=3,callback='v1:launch:'+revision))
+    apply(update(101,number=3,callback='v2:launch:'+revision))
     with Session() as s:
         cmd=s.scalar(select(TelegramCommand));assert cmd.body['recording_authorized']
         assert cmd.body['command_key']==cmd.id
@@ -91,7 +91,7 @@ def test_expired_dialog_and_cancel_do_not_start_recording(client):
     apply(update(101,'https://telemost.yandex.ru/j/1234567890',1))
     with Session.begin() as s:
         d=s.get(TelegramDialog,'101');revision=d.revision;d.expires_at=now()-timedelta(seconds=1)
-    assert 'устарела' in apply(update(101,number=2,callback='v1:launch:'+revision))[1]
+    assert 'устарела' in apply(update(101,number=2,callback='v2:launch:'+revision))[1]
     with Session() as s:assert s.scalar(select(func.count()).select_from(TelegramCommand))==0
 
 
@@ -104,7 +104,7 @@ def test_group_start_does_not_grant_access(client):
 def test_uncertain_start_reconciles_same_command_key(client):
     apply(update(101,'https://telemost.yandex.ru/j/1234567890',1))
     with Session() as s:rev=s.get(TelegramDialog,'101').revision
-    apply(update(101,number=2,callback='v1:launch:'+rev))
+    apply(update(101,number=2,callback='v2:launch:'+rev))
     with Session() as s:cid=s.scalar(select(TelegramCommand)).id
     accepted=[]
     def respond(request):
@@ -122,7 +122,7 @@ def test_uncertain_start_reconciles_same_command_key(client):
 def test_session_callback_and_cancellation_are_owner_scoped(client):
     apply(update(101,'https://telemost.yandex.ru/j/1234567890',1))
     with Session() as s:rev=s.get(TelegramDialog,'101').revision
-    apply(update(101,number=2,callback='v1:launch:'+rev))
+    apply(update(101,number=2,callback='v2:launch:'+rev))
     with Session() as s:cid=s.scalar(select(TelegramCommand)).id
     for n,op in enumerate(('session','stop_yes','retry_yes'),3):
         assert 'недоступна' in apply(update(202,number=n,callback=f'v1:{op}:{cid}'))[1]
@@ -172,6 +172,7 @@ def test_card_watcher_creates_only_owner_notifications(client):
     mid=owned_meeting(101);sid=str(uuid4())
     with Session.begin() as s:
         s.add(TelegramResource(kind='session',resource_id=sid,user_id='101'))
+        s.add(RecordingImport(session_id=sid,meeting_id=mid,recording_sha256='0'*64,request_sha256='1'*64))
         s.add(TelegramCard(session_id=sid,user_id='101',snapshot={'id':sid,'status':'uploaded','meeting_id':mid,'chunks':2}))
     with httpx.Client(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(AssertionError('No network for terminal session')))) as http:
         ui.watch_cards(http);ui.watch_cards(http)
@@ -184,24 +185,16 @@ def test_card_watcher_creates_only_owner_notifications(client):
 def test_stop_before_start_cancels_pending_launch(client):
     apply(update(101,'https://telemost.yandex.ru/j/1234567890',1))
     with Session() as s:rev=s.get(TelegramDialog,'101').revision
-    apply(update(101,number=2,callback='v1:launch:'+rev))
+    apply(update(101,number=2,callback='v2:launch:'+rev))
     with Session() as s:cid=s.scalar(select(TelegramCommand)).id
-    apply(update(101,number=3,callback=f'v1:stop_yes:{cid}'))
-    requests=[]
-    def respond(request):
-        requests.append(request.url.path)
-        return httpx.Response(404)
-    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
-        assert ui.command_one(http)
-        assert not ui.command_one(http)
-    assert requests==[f'/api/telemost/sessions/{cid}/stop']
+    apply(update(101,number=3,callback=f'v1:stop:{cid}'))
+    with Session() as s:
+        action=s.scalar(select(TelegramEvent).where(TelegramEvent.event_key=='update:3')).payload['reply_markup']['inline_keyboard'][0][0]['callback_data']
+    apply(update(101,number=4,callback=action))
+    assert not ui.command_one(None)
     with Session() as s:
         assert s.get(TelegramCommand,cid).status=='cancelled'
-        # Only the local, not-yet-dispatched launch is known to be cancelled.
-        # A remote 404 does not prove the recording's final outcome.
-        state=s.get(TelegramCard,cid).snapshot
-        assert state['status']=='starting' and state['_stop_uncertain']
-        assert state['_agent_issue']=='session_missing'
+        assert s.get(TelegramCard,cid).snapshot['status']=='cancelled'
 
 
 def test_overdue_uses_task_timezone(client,monkeypatch):

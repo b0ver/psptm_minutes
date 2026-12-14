@@ -3,9 +3,10 @@
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/../.." && pwd)
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/minutes-restore.XXXXXX")
 project="psptm-minutes-restore-drill-$$"
 case "$project" in psptm-minutes-restore-drill-[0-9]*) ;; *) exit 1 ;; esac
+python3 -B "$root/scripts/ops/empty_project.py" "$project"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/minutes-restore.XXXXXX")
 cat > "$scratch/compose.restore.yaml" <<'YAML'
 services:
   tests:
@@ -26,8 +27,9 @@ cleanup() {
   if [[ $result = 0 ]]; then rm -rf "$scratch"; else echo "Restore drill failed; diagnostics: $scratch" >&2; fi
   exit "$result"
 }
-trap cleanup EXIT
 compose build tests > "$scratch/build.log" 2>&1
+python3 -B "$root/scripts/ops/empty_project.py" "$project"
+trap cleanup EXIT
 compose up -d --wait db
 compose run --rm --no-deps -T --user 0:0 -e DATA_DIR=/restore/source tests python scripts/ops/restore_fixture.py seed < /dev/null
 compose exec -T db pg_dump -U minutes -d minutes -Fc > "$scratch/database.dump"

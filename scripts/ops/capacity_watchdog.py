@@ -11,6 +11,8 @@ import math
 import os
 import re
 import signal
+import stat
+from contextlib import ExitStack, contextmanager
 import subprocess
 import sys
 import time
@@ -23,11 +25,15 @@ MOSCOW = ZoneInfo('Europe/Moscow')
 OWNER_LABEL = 'org.psptm.capacity.run'
 API = 'psptm-minutes-api-1'
 AGENT = 'psptm-minutes-telemost-agent-1'
+SECOND_AGENT = os.getenv('MINUTES_SECOND_AGENT', '')
+SECOND_IMAGE = os.getenv('MINUTES_SECOND_IMAGE', '')
+GPU_LOCK = Path('/tmp/psptm-benchmark-gpu.lock')
+LAB_LOCK = Path.home() / 'projects/psptm_minutes/benchmarks/qwen_lab/lab.lock'
 OLLAMA = 'ollama'
 LAB = 'ml-school-lab-worker-1'
 RECAP_BOT = 'recap-bot-1'
 RECAP_STT = 'recap-stt-1'
-INSPECT = ('{"id":{{json .Id}},"labels":{{json .Config.Labels}},'
+INSPECT = ('{"id":{{json .Id}},"image":{{json .Image}},"labels":{{json .Config.Labels}},'
            '"running":{{json .State.Running}},"status":{{json .State.Status}},'
            '"exit_code":{{json .State.ExitCode}},"health":'
            '{{with index .State "Health"}}{{json .Status}}{{else}}""{{end}}}')
@@ -50,15 +56,58 @@ with engine.connect() as c:
                  THEN json_array_length(m.transcript)>0 ELSE false END"""))
 print(json.dumps(counts))
 '''
+# Self-contained because the immutable watchdog is copied without the deploy tools.
 AGENT_PROBE = '''
 import json
+import os
 from pathlib import Path
-from states import TERMINAL
-root=Path('/data/telemost')
-if not root.is_dir(): raise SystemExit(2)
-states=[json.loads(p.read_text()) for p in root.glob('*/state.json')]
-# partial_saved is terminal for capacity; deployment has a stricter gate.
-print(json.dumps({'blocked':sum(s['status'] not in TERMINAL or s['status']=='upload_uncertain' for s in states)}))
+from uuid import UUID
+
+BLOCKING_TERMINAL = {'upload_uncertain'}
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def inspect_states():
+    from states import TERMINAL
+    root = Path('/data/telemost')
+    if (Path(os.environ.get('AGENT_DATA_DIR', str(root))) != root or
+            not root.is_dir() or root.is_symlink() or
+            TERMINAL != {'uploaded', 'partial_saved', 'upload_uncertain', 'failed', 'cancelled'}):
+        raise ValueError
+    total = blocked = 0
+    for folder in root.iterdir():
+        if folder.is_symlink():
+            raise ValueError
+        if not folder.is_dir():
+            continue
+        path = folder / 'state.json'
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        state = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+        if (not isinstance(state, dict) or str(UUID(folder.name)) != folder.name or
+                state.get('id') != folder.name or not isinstance(state.get('status'), str)):
+            raise ValueError
+        flags = [state.get(k, False) for k in ('recovery_pending', 'repair_requested')]
+        if any(type(value) is not bool for value in flags):
+            raise ValueError
+        total += 1
+        if state['status'] not in TERMINAL or state['status'] in BLOCKING_TERMINAL or any(flags):
+            blocked += 1
+    return total, blocked
+
+
+try:
+    total, blocked = inspect_states()
+except Exception:
+    print(json.dumps({'error': 'agent_probe_unavailable'}))
+    raise SystemExit(2) from None
+print(json.dumps({'blocked': blocked}))
 '''
 LAB_QUEUE_PROBE = '''
 import json
@@ -113,7 +162,7 @@ def load_job(path):
     if job['measure'] == job['database']:
         raise Refused('invalid_job')
     lock = Path(job['lab_lock'])
-    if not lock.is_absolute() or not lock.is_file() or lock.is_symlink():
+    if lock != LAB_LOCK or not lock.is_file() or lock.is_symlink():
         raise Refused('lab_lock_unavailable')
     job['_path'] = path
     return job
@@ -133,6 +182,61 @@ def owned(job, role):
     return row
 
 
+@contextmanager
+def shared_leases(job):
+    """Acquire both pre-existing locks without creating, truncating or replacing either."""
+    with ExitStack() as stack:
+        locks = []
+        for path, busy in ((Path(job['lab_lock']), 'lab_busy'), (GPU_LOCK, 'gpu_lock_busy')):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise Refused('invalid_shared_lock')
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused(busy) from None
+            except OSError:
+                raise Refused('shared_lock_unavailable') from None
+            locks.append((path, info))
+
+        def verify():
+            for path, info in locks:
+                try:
+                    current = path.lstat()
+                    same = os.path.samestat(info, current) and current.st_nlink == 1
+                except OSError:
+                    same = False
+                if not same:
+                    raise Refused('shared_lock_changed')
+        verify()
+        yield verify
+
+
+def second_recorder_idle():
+    # The standalone recorder has no Compose labels or healthcheck. Pin the
+    # observed image and execute only against its immutable container ID.
+    try:
+        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', SECOND_AGENT)
+                or SECOND_AGENT == AGENT or not re.fullmatch(r'sha256:[a-f0-9]{64}', SECOND_IMAGE)):
+            raise Refused('second_recorder_unavailable')
+        row = inspect(SECOND_AGENT)
+        if (row['running'] is not True or row['status'] != 'running'
+                or row['image'] != SECOND_IMAGE or row['health'] not in ('', 'healthy')
+                or not re.fullmatch('[0-9a-f]{64}', row['id'])):
+            raise Refused('second_recorder_unavailable')
+        result = json.loads(command(['docker', 'exec', row['id'], 'python', '-B', '-c', AGENT_PROBE]))
+        if (not isinstance(result, dict) or set(result) != {'blocked'}
+                or type(result['blocked']) is not int or result['blocked'] < 0
+                or inspect(SECOND_AGENT) != row):
+            raise Refused('second_recorder_unavailable')
+    except Exception:
+        raise Refused('second_recorder_unavailable') from None
+    if result['blocked']:
+        raise Refused('production_busy')
+
+
 def production_idle():
     for name, service in ((API, 'api'), (AGENT, 'telemost-agent')):
         row = inspect(name)
@@ -141,8 +245,8 @@ def production_idle():
                 or labels.get('com.docker.compose.project') != 'psptm-minutes'
                 or labels.get('com.docker.compose.service') != service):
             raise Refused('production_probe_unavailable')
-    counts = json.loads(command(['docker', 'exec', API, 'python', '-c', QUEUE_PROBE]))
-    sessions = json.loads(command(['docker', 'exec', AGENT, 'python', '-c', AGENT_PROBE]))
+    counts = json.loads(command(['docker', 'exec', API, 'python', '-B', '-c', QUEUE_PROBE]))
+    sessions = json.loads(command(['docker', 'exec', AGENT, 'python', '-B', '-c', AGENT_PROBE]))
     lab = inspect(LAB)
     labels = lab.get('labels') or {}
     if (not lab['running'] or labels.get('com.docker.compose.project') != 'ml-school'
@@ -158,6 +262,7 @@ def production_idle():
         raise Refused('production_probe_unavailable')
     if any(values):
         raise Refused('production_busy')
+    second_recorder_idle()
     recap_idle()
 
 
@@ -448,15 +553,14 @@ def supervise(job, stop_at):
     for role in ('measure', 'database'):
         if owned(job, role)['status'] != 'created':
             raise Refused('fresh_containers_required')
-    with Path(job['lab_lock']).open('r+') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused('lab_busy') from None
+    with shared_leases(job) as verify_leases:
         try:
             # The database is CPU-only. The full GPU admission runs after its
             # health check, immediately before starting the GPU/HTTP client.
             production_idle()
+            verify_leases()
+            if time.time() >= stop_at:
+                raise Refused('window_closed')
             save(job, 'starting', stop_at=stop_at)
             command(['docker', 'start', job['database']])
             health_until = min(stop_at, time.time() + 90)
@@ -467,9 +571,13 @@ def supervise(job, stop_at):
             if time.time() >= stop_at:
                 raise Refused('window_closed')
             resource_gate(job, starting=True)
+            verify_leases()
+            if time.time() >= stop_at:
+                raise Refused('window_closed')
             command(['docker', 'start', job['measure']])
             save(job, 'running', stop_at=stop_at)
             while True:
+                verify_leases()
                 row = owned(job, 'measure')
                 if not row['running']:
                     if row['status'] != 'exited' or row['exit_code'] != 0:
@@ -526,7 +634,9 @@ def main():
             print(json.dumps({'idle_worker_bound': True, 'ready': False, 'admission': 'not_checked'}))
         elif args.mode == 'check':
             owned(job, 'measure'); owned(job, 'database')
-            resource_gate(job, starting=True)
+            with shared_leases(job) as verify_leases:
+                resource_gate(job, starting=True)
+                verify_leases()
             print(json.dumps({'ready': True, 'window_open': deadline(datetime.now(MOSCOW)) is not None}))
         else:
             if args.stop_at is None:

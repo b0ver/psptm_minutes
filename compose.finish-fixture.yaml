@@ -1,0 +1,81 @@
+name: minutes-finish-02-fixture
+x-test-image: &test-image sha256:89ce2deab5c9adec2de5e38b94ae2fbad5df28f263df72d8d3da102b47c282f7
+services:
+  db:
+    image: postgres:16.10-alpine@sha256:029660641a0cfc575b14f336ba448fb8a75fd595d42e1fa316b9fb4378742297
+    environment: {POSTGRES_DB: minutes, POSTGRES_USER: minutes, POSTGRES_PASSWORD: test-only}
+    tmpfs: [/var/lib/postgresql/data]
+    networks: [fixture]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U minutes -d minutes]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  api:
+    image: *test-image
+    pull_policy: never
+    command: [uvicorn, app.api:app, --host, 0.0.0.0, --port, '8080', --no-access-log]
+    environment: &runtime
+      DB_HOST: db
+      DB_PASSWORD_FILE: /app/tests/db-password
+      DATA_DIR: /tmp/minutes-data
+      MINUTES_API_URL: http://api:8080
+      PYTHONPATH: /app
+    read_only: true
+    volumes:
+      - ./app:/app/app:ro
+    tmpfs: ['/tmp:rw,mode=1777,size=256m']
+    networks: [fixture]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  telemost-agent:
+    image: sha256:481d79580c53522621dbac8f9fc9f954f00cba18f64b2bbaae5f5e8066d83d85
+    platform: linux/amd64
+    pull_policy: never
+    command: [python, /fixture/recorder.py]
+    environment:
+      MINUTES_API_URL: http://api:8080
+      AGENT_DATA_DIR: /data/telemost
+      # Explicit synthetic-only opt-in; production defaults to disabled.
+      MINUTES_KNOWN_EMPTY_ENABLED: ${FIXTURE_KNOWN_EMPTY_ENABLED:-1}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,mode=1777,size=256m
+      - /data:rw,uid=10001,gid=10001,size=512m
+      - /home/recorder:rw,uid=10001,gid=10001,size=32m
+    volumes:
+      - ./integrations/telemost/service.py:/agent/service.py:ro
+      - ./integrations/telemost/known_empty.py:/agent/known_empty.py:ro
+      - ./integrations/telemost/known_empty.js:/agent/known_empty.js:ro
+      - ./scripts/finish_fixture/recorder.py:/fixture/recorder.py:ro
+    networks: [fixture]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  journey:
+    image: *test-image
+    pull_policy: never
+    command: [python, /fixture/journey.py]
+    environment:
+      <<: *runtime
+      FINISH_MODES: ${FINISH_MODES:-complete,return,unknown,outage,partial,lost_ack}
+    read_only: true
+    tmpfs: ['/tmp:rw,mode=1777,size=128m']
+    volumes:
+      - ./app:/app/app:ro
+      - ./scripts/finish_fixture/journey.py:/fixture/journey.py:ro
+    working_dir: /app
+    networks: [fixture]
+    depends_on:
+      telemost-agent: {condition: service_healthy}
+networks:
+  fixture: {internal: true}

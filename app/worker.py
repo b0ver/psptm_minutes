@@ -4,7 +4,7 @@ import time
 import httpx
 from sqlalchemy import select, text, update
 
-from app import ai
+from app import ai, reports
 from app.db import engine, Session, Meeting, Action
 from app.registry import audit
 from app.settings import DATA_DIR
@@ -62,10 +62,20 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
             m = s.get(Meeting, meeting_id)
             m.error_code = code
             m.status = "queued" if retry and m.attempts < 3 else "failed"
+            reports.fail_upstream(s, m)
         log.warning("job=%s code=%s", meeting_id, code)
         if retry:
             time.sleep(10)
     return True
+
+
+def recover_interrupted(s):
+    s.execute(update(Meeting).where(Meeting.status == "processing", Meeting.attempts < 3)
+              .values(status="queued", error_code="worker_recovered"))
+    interrupted = s.scalars(select(Meeting).where(Meeting.status == "processing").with_for_update())
+    for meeting in interrupted:
+        meeting.status, meeting.error_code = "failed", "worker_interrupted"
+        reports.fail_upstream(s, meeting)
 
 
 def main():
@@ -76,8 +86,7 @@ def main():
             log.error("worker_already_active")
             return
         with Session.begin() as s:
-            s.execute(update(Meeting).where(Meeting.status == "processing", Meeting.attempts < 3).values(status="queued", error_code="worker_recovered"))
-            s.execute(update(Meeting).where(Meeting.status == "processing").values(status="failed", error_code="worker_interrupted"))
+            recover_interrupted(s)
         while True:
             conn.execute(text("SELECT 1"))
             if not process_one(lock_connection=conn):

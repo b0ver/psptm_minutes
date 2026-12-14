@@ -1,16 +1,16 @@
 """User-requested Markdown exports, checked against ownership again at delivery."""
 from sqlalchemy import select
-from app.db import Meeting,MeetingReport,RecordingImport,TelegramResource
+from app.db import Meeting,MeetingReport,RecordingImport
 from app import reports
 
 
 def document(s,user,meeting_id,section):
-    owner=s.get(TelegramResource,('meeting',meeting_id))
-    if not owner or owner.user_id!=user:raise ValueError('export_unavailable')
+    from app.telegram_ui import owned
+    if not owned(s,user,'meeting',meeting_id):raise ValueError('export_unavailable')
     meeting=s.get(Meeting,meeting_id)
     if not meeting:raise ValueError('export_unavailable')
     title=meeting.title.replace('\r',' ').replace('\n',' ')
-    pieces=[f'# {title}',f'\nID встречи: {meeting.id}']
+    pieces=[f'# {title}', '> Черновик. Поручения утверждает человек.',f'\nID встречи: {meeting.id}']
     from app.meeting_context import data,annotate,roster
     context=data(s,meeting.id)
     if context.get('participants'):

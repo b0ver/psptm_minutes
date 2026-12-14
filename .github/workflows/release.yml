@@ -27,6 +27,7 @@ jobs:
       runtime: ${{ steps.images.outputs.runtime }}
       gpu: ${{ steps.images.outputs.gpu }}
       telemost: ${{ steps.images.outputs.telemost }}
+      manifest_sha256: ${{ steps.images.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -98,11 +99,13 @@ jobs:
             docker run --rm --network none --read-only --tmpfs /tmp:size=256m,mode=1777 --shm-size=512m --cap-drop=ALL --security-opt=no-new-privileges --cpus 2 --memory 2g \
               -v "$PWD/release/main-20261119/surface_probe.py:/surface_probe.py:ro" \
               --entrypoint python "$ref" /surface_probe.py "$kind"
+            built_id=$(docker image inspect --format '{{.Id}}' "$ref")
+            export "BUILT_${kind^^}_ID=$built_id"
             docker push "$ref"
+            docker pull --platform linux/amd64 "$ref"
             test "$(gh api "/users/$owner/packages/container/$package-rc-$kind" --jq .visibility)" = private
-            digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")
-            echo "$kind=$digest" >> "$GITHUB_OUTPUT"
           done
+          python3 -B scripts/ops/release_images.py outputs >> "$GITHUB_OUTPUT"
       - name: Cleanup
         if: always()
         run: |
@@ -215,6 +218,7 @@ jobs:
           RELEASE_GPU: ${{ needs.build.outputs.gpu }}
           RELEASE_TELEMOST: ${{ needs.build.outputs.telemost }}
           RELEASE_SHA: ${{ github.sha }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
         run: bash scripts/ops/deploy.sh "$DEPLOY_ROOT" psptm-minutes-staging
   production:
     # Enable only after manifest acceptance, protected approval and staging rollback.
@@ -234,4 +238,5 @@ jobs:
           RELEASE_GPU: ${{ needs.build.outputs.gpu }}
           RELEASE_TELEMOST: ${{ needs.build.outputs.telemost }}
           RELEASE_SHA: ${{ github.sha }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
         run: bash scripts/ops/deploy.sh "$DEPLOY_ROOT" psptm-minutes

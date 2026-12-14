@@ -1,5 +1,9 @@
 # CI/CD и эксплуатация корпоративной альфы
 
+## Кандидат Telegram от 14 декабря 2026 года
+
+[Изменения и условия допуска](reliability/telegram-ui.md). Для живых встреч используется СветЛановна. Recap обслуживает загрузки. Допуск в production не выдан.
+
 Спринт 21 октября: [план и результаты](sprints/2026-10-21-alpha-rc.md). Добавлены bounded retries анализа, отдельный Python lock агента, аудит обоих lockfile и synthetic restore drill в CI/release. Исторические результаты от 13 октября ниже не описывают итог повторной проверки 21 октября.
 
 Повторная проверка 21 октября: 196 integration + 6 benchmark tests passed; recorder controls и checkpoint normal/SIGKILL, synthetic restore и аудит обоих Python lockfile прошли в [CI `ff63d1c`](https://github.com/b0ver/psptm_minutes/actions/runs/39585463301) на Linux/amd64. Локальная проверка выполнена на arm64. Дополнительные PostgreSQL-регрессии queue guard описаны в [матрице приёмки](reports/release-acceptance-2026-10-21.md). Ни staging promotion, ни восстановление production-данных этими проверками не подтверждаются.

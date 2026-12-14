@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 from datetime import date
 import json
 import hashlib
@@ -299,6 +299,36 @@ async def telemost_stop(session_id: str):
         raise HTTPException(422, 'Некорректный идентификатор сессии') from None
     r = await telemost_request('POST', '/sessions/' + session_id + '/stop')
     return JSONResponse(r.json(), status_code=r.status_code)
+
+
+async def _guarded_session_action(sid, action, expected):
+    # Never fall back to the older, unconditional stop/import routes.
+    response = await telemost_request('POST', f'/sessions/{sid}/{action}')
+    if response.status_code != 202:
+        status = response.status_code if 400 <= response.status_code < 600 else 502
+        raise HTTPException(status, 'session_action_unconfirmed')
+    try:
+        state = response.json()
+    except ValueError:
+        raise HTTPException(502, 'session_action_unconfirmed') from None
+    if (not isinstance(state, dict) or state.get('id') != sid or state.get('status') != expected
+            or (action == 'accept-partial' and state.get('recording_complete') is not False)):
+        raise HTTPException(502, 'session_action_unconfirmed')
+    return state
+
+
+@app.post('/api/telemost/sessions/{session_id}/cancel-entry', status_code=202)
+async def telemost_cancel_entry(session_id: UUID):
+    return await _guarded_session_action(str(session_id), 'cancel-entry', 'cancelled')
+
+
+@app.post('/api/telemost/sessions/{session_id}/accept-partial', status_code=202)
+async def telemost_accept_partial(session_id: UUID):
+    sid = str(session_id)
+    with Session() as s:
+        if s.get(RecordingImport, sid):
+            raise HTTPException(409, 'recording_already_imported')
+    return await _guarded_session_action(sid, 'accept-partial', 'uploading')
 
 
 @app.get('/api/telemost/sessions/{session_id}/preview')

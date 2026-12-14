@@ -1,0 +1,47 @@
+services:
+  api:
+    environment:
+      DATA_DIR: /data
+    image: ${REL06_RUNTIME_IMAGE:?Built runtime image ID required}
+    volumes: !override
+      - ./tests/db-password:/app/tests/db-password:ro
+      - stage_imports:/data
+  telemost-agent:
+    image: ${REL06_RECORDER_IMAGE:?Built recorder image ID required}
+    volumes: !override
+      - ./scripts/finish_fixture/recorder.py:/fixture/recorder.py:ro
+  recap-ingress:
+    image: ${REL06_RUNTIME_IMAGE:?Built runtime image ID required}
+    platform: linux/amd64
+    pull_policy: never
+    command: [uvicorn, app.recap_ingress:app, --host, 0.0.0.0, --port, '8081', --no-access-log]
+    environment:
+      DB_HOST: db
+      DB_PASSWORD_FILE: /app/tests/db-password
+      DATA_DIR: /data
+      RECAP_BRIDGE_KEY_FILE: /fixture/bridge-key
+      RECAP_OWNER: '101'
+      RECAP_NAMESPACE: 00000000-0000-0000-0000-000000000011
+    volumes:
+      - ./tests/db-password:/app/tests/db-password:ro
+      - ./scripts/rel06_fixture/bridge-key:/fixture/bridge-key:ro
+      - stage_imports:/data
+    read_only: true
+    tmpfs: ['/tmp:rw,mode=1777,size=128m']
+    networks: [fixture]
+    depends_on:
+      api: {condition: service_healthy}
+  journey:
+    command: [python, /rel06/run.py]
+    environment:
+      MINUTES_RECORDING_OPERATORS: 101,202
+    volumes:
+      - ./scripts/rel06_fixture:/rel06:ro
+
+volumes:
+  stage_imports:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=256m,uid=10001,gid=10001

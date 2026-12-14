@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Isolated test double. No Docker socket or network access."""
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ['FAKE_RELEASE_ROOT'])
+args = sys.argv[1:]
+
+
+def call(name):
+    with (root / 'calls').open('a') as log:
+        print(name, file=log)
+
+
+if Path(sys.argv[0]).name == 'git':
+    assert args[-2:] == ['rev-parse', 'HEAD']
+    print('a' * 40)
+elif args[0] == 'build':
+    call('build')
+    Path(args[args.index('--iidfile') + 1]).write_text('sha256:' + 'b' * 64)
+elif args[0] == 'compose' and args[-2:] == ['build', 'tests']:
+    call('build')
+elif args[0] == 'compose' and args[-2:] == ['config', '--quiet']:
+    call('config')
+elif args[0] == 'compose' and args[-3:] == ['config', '--format', 'json']:
+    call('config')
+    assert 'diagnostics' in args
+    print((root / 'compose.json').read_text())
+elif args[0] == 'compose' and args[-1] == 'pull':
+    call('pull')
+elif args[:2] == ['image', 'inspect']:
+    call('inspect')
+    if os.environ['FAKE_RELEASE_CASE'] == 'unavailable':
+        sys.exit('private-marker')
+    print(json.dumps(json.loads((root / 'images.json').read_text())[args[-1]]))
+elif args[0] == 'ps' or args[:2] in (['volume', 'ls'], ['network', 'ls']):
+    key = {'ps': 'containers', 'volume': 'volumes', 'network': 'networks'}[args[0]]
+    if args[-1].startswith('name='):
+        key += '_by_name'
+    call(key)
+    case = os.environ['FAKE_RELEASE_CASE']
+    if case == 'late_collision' and key == 'containers':
+        if 'build' in (root / 'calls').read_text().splitlines():
+            print('private-marker')
+    if case == key + '_error':
+        sys.exit('private-marker')
+    if case == key + '_busy':
+        print('private-marker')
+elif args[0] == 'compose' and 'up' in args:
+    call('up')
+    sys.exit(71)
+else:
+    call('unexpected')
+    sys.exit(9)

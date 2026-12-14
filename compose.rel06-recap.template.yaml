@@ -1,0 +1,78 @@
+# Reviewed production overlay only; NEVER run before coordinator admission.
+# Base must be the current private release Compose, not the dirty source checkout.
+services:
+  api:
+    image: ${REL06_RUNTIME_IMAGE:?Exact accepted runtime image ID required}
+    pull_policy: never
+  worker:
+    image: ${REL06_GPU_IMAGE:?Exact accepted GPU image ID required}
+    pull_policy: never
+  analysis-worker:
+    image: ${REL06_RUNTIME_IMAGE:?Exact accepted runtime image ID required}
+    pull_policy: never
+  calendar-scheduler:
+    image: ${REL06_RUNTIME_IMAGE:?Exact accepted runtime image ID required}
+    pull_policy: never
+  telemost-agent:
+    environment:
+      MINUTES_KNOWN_EMPTY_ENABLED: '0'
+    image: ${REL06_RECORDER_IMAGE:?Exact accepted recorder image ID required}
+    pull_policy: never
+  telegram:
+    image: ${REL06_RUNTIME_IMAGE:?Exact accepted runtime image ID required}
+    pull_policy: never
+    environment:
+      MINUTES_RECORDING_OPERATORS: ${REL06_RECORDING_OPERATORS:?Two verified private operators required}
+      MINUTES_RECORDING_EXTENSION_MINUTES: '90'
+  recap-ingress:
+    image: ${REL06_RUNTIME_IMAGE:?Exact accepted runtime image ID required}
+    pull_policy: never
+    command: [uvicorn, app.recap_ingress:app, --host, 0.0.0.0, --port, '8081', --no-access-log]
+    environment:
+      DB_HOST: db
+      DB_PASSWORD_FILE: /run/secrets/rel06_db_password
+      RECAP_BRIDGE_KEY_FILE: /run/secrets/recap_bridge_key
+      RECAP_OWNER: ${REL06_RECAP_OWNER:?Verified ReCap private owner required}
+      RECAP_NAMESPACE: ${REL06_RECAP_NAMESPACE:?Stable dedicated UUID namespace required}
+    secrets: [rel06_db_password, recap_bridge_key]
+    volumes: [rel06_shared_recordings:/data]
+    networks: [rel06_database, recap_internal]
+    read_only: true
+    tmpfs: ['/tmp:size=64m,mode=1777']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: 'no'
+  recap-gateway:
+    image: ${REL06_RUNTIME_IMAGE:?Exact accepted runtime image ID required}
+    pull_policy: never
+    command: [python, -m, app.recap_bridge.gateway]
+    environment:
+      RECAP_TELEGRAM_TOKEN_FILE: /run/secrets/recap_telegram_token
+      RECAP_BRIDGE_KEY_FILE: /run/secrets/recap_bridge_key
+      RECAP_OWNER: ${REL06_RECAP_OWNER:?Verified ReCap private owner required}
+      RECAP_NAMESPACE: ${REL06_RECAP_NAMESPACE:?Stable dedicated UUID namespace required}
+      RECAP_INGRESS_URL: http://recap-ingress:8081
+      RECAP_REGISTRY_DIR: /data/registry
+    secrets: [recap_bridge_key, recap_telegram_token]
+    volumes: [recap_registry:/data]
+    networks: [recap_internal, recap_telegram]
+    read_only: true
+    tmpfs: ['/tmp:size=64m,mode=1777']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: 'no'
+networks:
+  rel06_database:
+    external: true
+    name: ${REL06_DATABASE_NETWORK:?Exact current Minutes DB network required}
+  recap_internal: {internal: true}
+  recap_telegram: {}
+volumes:
+  recap_registry:
+  rel06_shared_recordings:
+    external: true
+    name: ${REL06_RECORDINGS_VOLUME:?Exact current Minutes recordings volume required}
+secrets:
+  rel06_db_password: {file: '${REL06_DB_PASSWORD_FILE:?Existing Minutes DB password mount required}'}
+  recap_bridge_key: {file: '${REL06_BRIDGE_KEY_FILE:?Dedicated bridge key file required}'}
+  recap_telegram_token: {file: '${REL06_RECAP_TOKEN_FILE:?Existing ReCap token handoff required}'}

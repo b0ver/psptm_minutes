@@ -6,19 +6,21 @@ root=${1:?absolute managed deployment root required}
 project=${2:?Compose project required}
 [[ "$root" = /* && "$root" != / && "$root" != *$'\n'* ]]
 [[ "$project" = psptm-minutes || "$project" = psptm-minutes-staging ]]
-[[ ${RELEASE_SHA:?} =~ ^[0-9a-f]{40}$ ]]
-for ref in "${RELEASE_RUNTIME:?}" "${RELEASE_GPU:?}" "${RELEASE_TELEMOST:?}"; do
-  [[ "$ref" =~ ^ghcr.io/[a-z0-9/_.-]+@sha256:[0-9a-f]{64}$ ]]
-done
+source_dir=$(cd "$(dirname "$0")/../.." && pwd)
+verify_images() {
+  python3 -B "$source_dir/scripts/ops/release_images.py" "$1"
+}
+# Validate all three package roles and the build receipt before touching the host.
+manifest=$(verify_images manifest)
 [[ -d "$root/shared/secrets" && -f "$root/shared/.env" ]]
 mkdir -p "$root/releases" "$root/backups"
 exec 9>"$root/deploy.lock"
 flock -n 9
-source_dir=$(cd "$(dirname "$0")/../.." && pwd)
 release="$root/releases/$RELEASE_SHA"
 # Never rewrite the manifest of an existing release.
 [[ ! -e "$release" ]]
 mkdir "$release"
+printf '%s\n' "$manifest" > "$release/release-images.json"
 cp "$source_dir"/compose{,.gpu,.telemost}.yaml "$release/"
 ln -s "$root/shared/secrets" "$release/secrets"
 ln -s "$root/shared/.env" "$release/.env"
@@ -40,15 +42,16 @@ compose() {
     -f "$directory/compose.telemost.yaml" -f "$directory/compose.release.yaml" \
     --profile ai --profile telegram --profile calendar --profile telemost "$@"
 }
-compose "$release" config --quiet
+# Include the diagnostic service in the image check. Never log the rendered configuration.
+compose "$release" --profile diagnostics config --format json | verify_images compose
 compose "$release" pull
+verify_images pulled
 previous=''
 if [[ -L "$root/current" ]]; then previous=$(readlink -f "$root/current"); fi
 if [[ -z "$previous" ]]; then
   [[ "$project" = psptm-minutes-staging ]]
-  # Initial staging must have no containers or existing database/recordings volumes.
-  [[ -z $(docker ps -aq --filter "label=com.docker.compose.project=$project") ]]
-  [[ -z $(docker volume ls -q --filter "label=com.docker.compose.project=$project") ]]
+  [[ ! -e "$root/current" && ! -L "$root/current" ]]
+  python3 -B "$source_dir/scripts/ops/empty_project.py" "$project"
 else
   [[ -f "$previous/compose.release.yaml" ]]
 fi

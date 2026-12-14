@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -36,6 +37,10 @@ def job(tmp_path, monkeypatch):
     tmp_path.chmod(0o700)
     lock = tmp_path / 'lab.lock'
     lock.touch(mode=0o600)
+    gpu = tmp_path / 'gpu.lock'
+    gpu.touch(mode=0o600)
+    monkeypatch.setattr(cw, 'LAB_LOCK', lock)
+    monkeypatch.setattr(cw, 'GPU_LOCK', gpu)
     path = tmp_path / 'job.json'
     data = dict(run_id='a' * 16, project='psptm-minutes-capacity-' + 'a' * 16,
                 measure='1' * 64, database='2' * 64, model_digest='3' * 64,
@@ -117,8 +122,8 @@ def test_production_work_interrupts_only_own_containers_before_unlock(job, monke
             data.update(running=True, status='running')
         else:
             assert argv[1:4] == ['stop', '--time', '10']
-            with Path(job['lab_lock']).open('r+') as other:
-                with pytest.raises(BlockingIOError):
+            for path in (cw.LAB_LOCK, cw.GPU_LOCK):
+                with path.open('rb') as other, pytest.raises(BlockingIOError):
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
             stops.append(argv[-1])
             data.update(running=False, status='exited')
@@ -281,3 +286,135 @@ def test_native_ollama_refuses_unexpected_cgroup(monkeypatch, group):
     monkeypatch.setattr(cw, 'command', lambda *a, **k: 'ActiveState=active\nControlGroup=' + group)
     with pytest.raises(cw.Refused):
         cw.native_ollama_pids()
+
+
+def test_busy_gpu_lease_releases_lab_before_any_start(job, monkeypatch):
+    now = clock(monkeypatch)
+    monkeypatch.setattr(cw, 'owned', lambda job, role: row(job, role))
+    monkeypatch.setattr(cw, 'command', lambda *a, **k: pytest.fail('must not start or stop'))
+    with cw.GPU_LOCK.open('rb') as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(cw.Refused, match='gpu_lock_busy'):
+            cw.supervise(job, cw.deadline(now).timestamp())
+        with cw.LAB_LOCK.open('rb') as free:
+            fcntl.flock(free, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize('bad', ['symlink', 'missing', 'hardlink', 'directory'])
+def test_untrusted_gpu_lock_is_never_created_or_used(job, bad):
+    cw.GPU_LOCK.unlink()
+    if bad == 'symlink':
+        cw.GPU_LOCK.symlink_to(cw.LAB_LOCK)
+    elif bad == 'hardlink':
+        cw.GPU_LOCK.hardlink_to(cw.LAB_LOCK)
+    elif bad == 'directory':
+        cw.GPU_LOCK.mkdir()
+    with pytest.raises(cw.Refused, match='shared_lock'):
+        with cw.shared_leases(job):
+            pytest.fail('unsafe lock')
+    if bad == 'missing':
+        assert not cw.GPU_LOCK.exists()
+
+
+def test_arbitrary_lab_path_refused(job):
+    data = json.loads(job['_path'].read_text())
+    data['lab_lock'] = str(cw.GPU_LOCK)
+    job['_path'].write_text(json.dumps(data))
+    with pytest.raises(cw.Refused, match='lab_lock_unavailable'):
+        cw.load_job(job['_path'])
+
+
+@pytest.mark.parametrize('which', ['LAB_LOCK', 'GPU_LOCK'])
+def test_replaced_lease_invalidates_admission(job, which):
+    with cw.shared_leases(job) as verify:
+        lock = getattr(cw, which)
+        lock.unlink()
+        lock.touch()
+        with pytest.raises(cw.Refused, match='shared_lock_changed'):
+            verify()
+
+
+@pytest.mark.parametrize('error', ['image', 'stopped', 'paused', 'replaced', 'schema', 'invalid', 'bad_json', 'error'])
+def test_secondary_recorder_must_be_verified(monkeypatch, error):
+    monkeypatch.setattr(cw, 'SECOND_AGENT', 'fixture-recorder')
+    monkeypatch.setattr(cw, 'SECOND_IMAGE', 'sha256:' + 'c' * 64)
+    state = dict(id='a' * 64, running=True, status='running', image=cw.SECOND_IMAGE, health='')
+    if error == 'image':
+        state['image'] = 'sha256:' + 'b' * 64
+    if error == 'stopped':
+        state['running'] = False
+    if error == 'paused':
+        state['status'] = 'paused'
+    def inspect(name):
+        assert name == cw.SECOND_AGENT
+        return state.copy()
+    def probe(argv):
+        if error == 'replaced':
+            state['id'] = 'b' * 64
+        if error == 'error':
+            raise RuntimeError('untrusted detail')
+        return {'schema': '{}', 'invalid': '{"blocked":false}', 'bad_json': 'bad'}.get(error, '{"blocked":0}')
+    monkeypatch.setattr(cw, 'inspect', inspect)
+    monkeypatch.setattr(cw, 'command', probe)
+    with pytest.raises(cw.Refused, match='^second_recorder_unavailable$'):
+        cw.second_recorder_idle()
+
+
+@pytest.mark.parametrize('blocked', [0, 1])
+def test_second_recorder_has_priority_even_if_first_idle(monkeypatch, blocked):
+    monkeypatch.setattr(cw, 'SECOND_AGENT', 'fixture-recorder')
+    monkeypatch.setattr(cw, 'SECOND_IMAGE', 'sha256:' + 'c' * 64)
+    def inspect(name):
+        if name == cw.SECOND_AGENT:
+            return dict(id='a' * 64, running=True, status='running', image=cw.SECOND_IMAGE, health='')
+        project, service = {cw.API: ('psptm-minutes', 'api'), cw.AGENT: ('psptm-minutes', 'telemost-agent'),
+                            cw.LAB: ('ml-school', 'lab-worker')}[name]
+        return dict(running=True, health='healthy', labels={
+            'com.docker.compose.project': project, 'com.docker.compose.service': service})
+    calls = []
+    def probe(argv):
+        assert argv[:2] == ['docker', 'exec'] and '-B' in argv
+        calls.append(argv[2])
+        if argv[2] == cw.API:
+            return json.dumps(dict(meetings=0, meeting_analysis=0, meeting_reports=0,
+                                   queued_meetings=0, queued_analysis=0))
+        if argv[2] == cw.LAB:
+            return '{"queued":0,"running":0,"unknown":0}'
+        assert argv[-1] == cw.AGENT_PROBE
+        return json.dumps({'blocked': blocked if argv[2] == 'a' * 64 else 0})
+    monkeypatch.setattr(cw, 'inspect', inspect)
+    monkeypatch.setattr(cw, 'command', probe)
+    monkeypatch.setattr(cw, 'recap_idle', lambda: calls.append('recap'))
+    if blocked:
+        with pytest.raises(cw.Refused, match='production_busy'):
+            cw.production_idle()
+    else:
+        cw.production_idle()
+        assert 'recap' in calls
+    assert cw.AGENT in calls and 'a' * 64 in calls
+
+
+def test_durable_probe_checks_all_states_and_refuses_symlink(tmp_path):
+    for i, status in enumerate(['uploaded', 'recording', 'failed', 'upload_uncertain', 'unknown']):
+        folder = tmp_path / str(UUID(int=i))
+        folder.mkdir()
+        (folder / 'state.json').write_text(json.dumps({'id': folder.name, 'status': status}))
+    source = cw.AGENT_PROBE.replace("'/data/telemost'", repr(str(tmp_path)))
+    def run():
+        return subprocess.run([sys.executable, '-B', '-c', source], text=True, capture_output=True,
+                              env=dict(os.environ, PYTHONPATH='/app/integrations/telemost'))
+    result = run()
+    assert result.returncode == 0 and json.loads(result.stdout) == {'blocked': 3}
+    (tmp_path / 'alias').symlink_to(tmp_path / str(UUID(int=0)))
+    assert run().returncode != 0
+    (tmp_path / 'alias').unlink()
+    (tmp_path / str(UUID(int=1)) / 'state.json').unlink()
+    assert run().returncode != 0
+
+
+def test_missing_second_recorder_configuration_refuses_admission(monkeypatch):
+    monkeypatch.setattr(cw, 'SECOND_AGENT', '')
+    monkeypatch.setattr(cw, 'SECOND_IMAGE', '')
+    monkeypatch.setattr(cw, 'inspect', lambda name: pytest.fail('must refuse before inspection'))
+    with pytest.raises(cw.Refused, match='^second_recorder_unavailable$'):
+        cw.second_recorder_idle()

@@ -5,7 +5,7 @@ uvicorn==0.34.0
 httpx==0.28.1
 pydantic==2.11.3
 
-av==19.0.1
+av==19.0.2
 
 # Security pin for the tracing dependency.
 opentelemetry-api==1.45.2

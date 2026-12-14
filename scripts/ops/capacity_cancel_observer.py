@@ -4,7 +4,6 @@ Run immediately after stopping the owned unit. The separate acceptance protocol
 must link this evidence to an active stream and the actual stop time.
 """
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -150,12 +149,13 @@ def main():
         with target.open('x') as output:
             output.write(json.dumps(report))
         report['run_id'] = job['run_id']
-        with open(job['lab_lock'], 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with cw.shared_leases(job) as verify_leases:
             report['samples'] = []
             report['observation_started_epoch'] = time.time()
             try:
-                _, report['quiescence_verified'] = observe(job, rows=report['samples'])
+                _, quiescent = observe(job, rows=report['samples'])
+                verify_leases()
+                report['quiescence_verified'] = quiescent
             finally:
                 report['observation_finished_epoch'] = time.time()
         report['result'] = 'quiescent' if report['quiescence_verified'] else 'quiescence_not_verified'

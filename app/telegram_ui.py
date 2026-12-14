@@ -1,5 +1,5 @@
 """Telegram control interface. Private chats; every resource operation is owner scoped.
-Content exports require an explicit owner request in a private chat; ordinary views contain metadata only.
+A confirmed recording includes private delivery of its draft summary. Files require a request.
 """
 from datetime import timedelta
 import hashlib
@@ -12,9 +12,10 @@ from uuid import uuid4, UUID
 import httpx
 from sqlalchemy import select, and_, exists, cast, Date, DateTime, func, literal
 
-from app import reports
+from app import reports, telegram_results
+from app.telegram_live import home, card_view, live_callback
 from app.db import (Session, Meeting, Action, Outbox, TelegramUser, TelegramResource,
-                    TelegramDialog, TelegramEvent, TelegramCommand, TelegramCard, now)
+                    TelegramDialog, TelegramEvent, TelegramCommand, TelegramCard, RecordingImport, RecapImport, now)
 from app.registry import locked_action, change_status
 
 API = os.getenv('MINUTES_API_URL', 'http://api:8080').rstrip('/')
@@ -23,7 +24,7 @@ SESSION_LABELS = {'starting':'Запуск', 'opening':'Открываем Те�
     'waiting_host':'Ожидаем допуска — впустите «Ассистента протокола · запись»', 'joined':'Ассистент вошёл',
     'recording':'Идёт запись', 'stopping':'Останавливаем запись', 'finishing':'Сохраняем запись',
     'saved':'Файл сохранён', 'uploading':'Передаём на обработку', 'uploaded':'Файл принят приложением',
-    'partial_saved':'Сохранена часть записи', 'upload_uncertain':'Запись сохранена; передачу нужно повторить',
+    'partial_saved':'Сохранена часть записи', 'upload_uncertain':'Запись сохранена. Подтверждения импорта пока нет.',
     'failed':'Ошибка подключения или записи', 'cancelled':'Отменено'}
 MEETING_LABELS={'queued':'В очереди на транскрибацию', 'processing':'Транскрибация', 'ready':'Транскрипт готов', 'failed':'Ошибка транскрибации'}
 REPORT_LABELS={'queued':'в очереди','processing':'готовится','ready':'готов','failed':'ошибка'}
@@ -84,9 +85,11 @@ def keyboard(rows):
 
 
 def menu(user=None):
-    rows=[[button('Мои встречи','v1:meetings:0'),button('Текущая обработка','v1:status')],
-        [button('Мои поручения','v1:tasks:open:0')], [button('Подключить к Телемосту','v1:new')],
+    rows=[[button('Мои встречи','v1:meetings:0'),button('К записям','v2:live')],
+        [button('Мои поручения','v1:tasks:open:0')], [button('Подключить к Телемосту','v2:liveconnect')],
         [button('Помощь','v1:help')]]
+    from app.recording_supervision import operators
+    if user in operators():rows.append([button('Управление записями','v1:ops')])
     from app.recovery_control import enabled
     if user is not None and enabled(user):
         rows.append([button('Перезагрузить','v1:repair')])
@@ -94,8 +97,19 @@ def menu(user=None):
 
 
 def owned(s, user, kind, rid):
-    return s.scalar(select(TelegramResource).where(TelegramResource.user_id==user,
-        TelegramResource.kind==kind, TelegramResource.resource_id==rid)) is not None
+    resource = s.get(TelegramResource, (kind, rid))
+    if not resource or resource.user_id != user:
+        return False
+    if kind == 'session':
+        from app.recovery_control import owns
+        return owns(s, user, rid)
+    if kind == 'meeting':
+        if s.scalar(select(RecapImport.session_id).where(RecapImport.meeting_id == rid)):
+            return False
+        receipt = s.scalar(select(RecordingImport).where(RecordingImport.meeting_id == rid))
+        if receipt and s.get(TelegramResource, ('session', receipt.session_id)):
+            return owned(s, user, 'session', receipt.session_id)
+    return True
 
 
 def dialog(s, user):
@@ -103,6 +117,47 @@ def dialog(s, user):
     if d and d.expires_at <= now():
         s.delete(d);s.flush();return None
     return d
+
+
+def existing_recording(s, user, url):
+    """Reuse only an owned unresolved attempt for this exact validated link.
+
+    Cached active/uncertain state prevents a duplicate; it never proves idle.
+    Calendar ownership must already be established by the existing contract.
+    """
+    from app.db import CalendarOccurrence
+    query=(select(TelegramCard, TelegramCommand)
+        .join(TelegramResource, and_(TelegramResource.kind=='session',
+              TelegramResource.resource_id==TelegramCard.session_id))
+        .outerjoin(TelegramCommand, TelegramCommand.id==TelegramCard.session_id)
+        .outerjoin(CalendarOccurrence, CalendarOccurrence.session_id==TelegramCard.session_id)
+        .where(TelegramResource.user_id==user, TelegramCard.user_id==user,
+               (TelegramCommand.body['url'].as_string()==url) | (CalendarOccurrence.start_request['url'].as_string()==url))
+        .order_by(TelegramResource.created_at.desc()))
+    for card, command in s.execute(query):
+        state=card.snapshot or {}
+        if ((command and command.kind=='start' and command.status=='pending') or
+            (state.get('status') in SESSION_LABELS and state['status'] not in TERMINAL) or
+            state.get('error_code')=='start_result_unknown' or
+            state.get('_agent_issue') or state.get('_stop_uncertain')):
+            card.settled=False
+            return card
+    return None
+
+
+def start_rejection(response):
+    """Allowlisted legacy recorder contract; arbitrary 409 is not busy."""
+    try:
+        detail=response.json().get('detail')
+    except (ValueError, AttributeError):
+        detail=None
+    if response.status_code==409:
+        if detail in ('Агент уже занят встречей. Сначала завершите её.', 'Агент уже занят встречей'):
+            return 'agent_busy'
+        if detail=='Ключ запуска использован с другими параметрами':
+            return 'start_key_conflict'
+        return 'start_conflict'
+    return 'start_rejected'
 
 
 def set_dialog(s, user, step, data):
@@ -125,16 +180,16 @@ def emit(s, user, key, text, markup=None, message_id=None, card=None, fingerprin
 
 
 def meeting_scope(user):
-    return exists().where(TelegramResource.kind=='meeting',TelegramResource.resource_id==Meeting.id,TelegramResource.user_id==user)
+    return telegram_results.live_meeting(Meeting.id) & exists().where(TelegramResource.kind=='meeting',TelegramResource.resource_id==Meeting.id,TelegramResource.user_id==user)
 
 
 def action_scope(user):
-    return exists().where(TelegramResource.kind=='meeting',TelegramResource.resource_id==Action.meeting_id,TelegramResource.user_id==user)
+    return telegram_results.live_meeting(Action.meeting_id) & exists().where(TelegramResource.kind=='meeting',TelegramResource.resource_id==Action.meeting_id,TelegramResource.user_id==user)
 
 
 def meetings_view(s,user,page=0):
     items=list(s.scalars(select(Meeting).where(meeting_scope(user)).order_by(Meeting.created_at.desc(),Meeting.id).offset(page*5).limit(6)))
-    rows=[[button(m.title[:50],f'v1:m:{m.id}')] for m in items[:5]]
+    rows=[[button(m.title[:50],f'v1:m:{m.id}')] for m in items[:5] if owned(s,user,'meeting',m.id)]
     navigation=[]
     if page:navigation.append(button('Назад',f'v1:meetings:{page-1}'))
     if len(items)>5:navigation.append(button('Далее',f'v1:meetings:{page+1}'))
@@ -148,15 +203,20 @@ def meeting_view(s,user,rid):
     m=s.get(Meeting,rid)
     if not m:return 'Встреча недоступна.',menu()
     analysis=reports.state(s,rid)
-    lines=[m.title,MEETING_LABELS.get(m.status,'Обработка'),'', 'Разборы:']
+    lines=[m.title,MEETING_LABELS.get(m.status,'Обработка'),'', 'Отчеты · Черновики']
     lines += [f"• {r['name']}: {REPORT_LABELS.get(r['status'],'ожидание')}" for r in analysis['reports']]
-    lines.append('\nMarkdown можно скачать по разделам в личном чате. Файл будет передан через Telegram.')
+    lines.append('\nМожно скачать отдельные файлы в этот чат.')
     from app.db import RecordingImport
     receipt=s.scalar(select(RecordingImport).where(RecordingImport.meeting_id==rid))
     if receipt and not receipt.complete:lines.insert(2,'Неполная запись: выводы относятся только к сохранённой части.')
-    return '\n'.join(lines),keyboard([[button('Выбрать разборы',f'v1:types:{rid}')],
-        [button('Скачать Markdown',f'v1:files:{rid}')],
+    rows=[]
+    if any(r['id']=='tldr' and r['status']=='ready' and (r['content'] or '').strip() for r in analysis['reports']):
+        rows.append([button('Открыть краткий итог',f'v2:brief:{rid}')])
+    if m.transcript and telegram_results.choices_open(s,user,rid):
+        rows.append([button('Выбрать отчет',f'v2:options:{rid}')])
+    rows.extend([[button('Скачать Markdown',f'v1:files:{rid}')],
         [button('Обновить',f'v1:m:{rid}'),button('Мои встречи','v1:meetings:0')]])
+    return '\n'.join(lines),keyboard(rows)
 
 
 def tasks_view(s,user,mode,page):
@@ -167,10 +227,12 @@ def tasks_view(s,user,mode,page):
     elif mode=='done':query=query.where(Action.status=='done')
     else:return 'Неизвестный фильтр.',menu()
     items=list(s.scalars(query.order_by(Action.id).offset(page*4).limit(5)))
-    lines=['Мои утверждённые поручения']
+    lines=['Мои утвержденные поручения']
+    statuses={'approved':'утверждено','in_progress':'в работе','done':'выполнено'}
     rows=[]
     for i,a in enumerate(items[:4],1):
-        lines += [f'\n{i}. {a.text[:450]}',f"Ответственный: {a.owner or 'не указан'} · Срок: {a.due_on or 'не указан'} ({a.timezone})",f"Статус: {a.status}"]
+        if not owned(s,user,'meeting',a.meeting_id):continue
+        lines += [f'\n{i}. {a.text[:450]}',f"Ответственный: {a.owner or 'не указан'} · Срок: {a.due_on or 'не указан'} ({a.timezone})",f"Статус: {statuses[a.status]}"]
         if a.status!='done':rows.append([button(f'{i}: В работе',f'p:{a.id}:{a.version}'),button(f'{i}: Выполнено',f'd:{a.id}:{a.version}')])
     if not items:lines.append('Поручений по этому фильтру нет. Черновики утверждаются в локальном приложении.')
     nav=[]
@@ -184,30 +246,16 @@ def tasks_view(s,user,mode,page):
 
 
 def recording_form(d):
-    names={r['id']:r['name'] for r in reports.catalog()}
     data=d.data
-    text=(f"Телемост\nНазвание: {data['title']}\nОжидаемая длительность: {data['duration_minutes']} минут\n"
-          'Разборы: '+', '.join(names[t] for t in data['types'])+'\n\n'
-          'Ассистент будет видимым участником с выключенными камерой и микрофоном. '
-          'Запуск подтверждает, что организатор и участники разрешили запись. '
-          'Ассистент остается до завершения встречи, исключения или команды остановки. '
-          'Аудио и AI-обработка остаются на сервере.')
-    return text,keyboard([[button('Разрешение получено — начать',f'v1:launch:{d.revision}')],
-        [button('Название',f'v1:title:{d.revision}'),button('Длительность',f'v1:duration:{d.revision}')],
-        [button('Типы разборов',f'v1:choose:{d.revision}:0')],[button('Отмена','v1:cancel')]])
-
-
-def types_view(d,page=0):
-    items=reports.catalog();rows=[]
-    for item in items[page*6:page*6+6]:
-        mark='✓ ' if item['id'] in d.data['types'] else '○ '
-        rows.append([button(mark+item['name'],f"v1:pick:{d.revision}:{items.index(item)}")])
-    nav=[]
-    if page:nav.append(button('Назад',f'v1:choose:{d.revision}:{page-1}'))
-    if len(items)>(page+1)*6:nav.append(button('Далее',f'v1:choose:{d.revision}:{page+1}'))
-    if nav:rows.append(nav)
-    rows += [[button('Готово',f'v1:chosen:{d.revision}')],[button('Отмена','v1:cancel')]]
-    return 'Выберите типы разборов. Для запуска нужен хотя бы один.',keyboard(rows)
+    text=(f"СветЛановна · Телемост\n{data['title']}\nОжидаемая длительность · {data['duration_minutes']} мин.\n\n"
+          'Ассистент войдет с выключенными камерой и микрофоном. Понадобится допуск. '
+          'Длительность не останавливает запись.\n\n'
+          'Пришлю краткий итог в этот личный чат. Затем предложу отчеты. '
+          'Поручения утверждает человек.\n\n'
+          'Организатор и участники разрешили запись?')
+    return text,keyboard([[button('Да, подключить',f'v2:launch:{d.revision}')],
+        [button('Название',f'v2:title:{d.revision}'),button('Длительность',f'v2:duration:{d.revision}')],
+        [button('Отмена','v1:cancel')]])
 
 
 def handle(s,update,allow_all,allowed_users):
@@ -215,11 +263,11 @@ def handle(s,update,allow_all,allowed_users):
     source=(callback or message or {}).get('from',{})
     if not message or source.get('is_bot'):return None
     chat=message.get('chat',{});user=str(source.get('id',''))
-    if not user.isdigit() or chat.get('type')!='private':
+    if not user.isdigit() or chat.get('type')!='private' or str(chat.get('id'))!=user:
         return (callback['id'],'Используйте личный чат с ботом.') if callback else None
     if not allow_all and user not in allowed_users:
         return (callback['id'],'Нет доступа') if callback else None
-    u=s.get(TelegramUser,user)
+    u=s.scalar(select(TelegramUser).where(TelegramUser.user_id==user).with_for_update(key_share=True))
     if not u:u=TelegramUser(user_id=user,chat_id=str(chat['id']),active=True);s.add(u);s.flush()
     if u.chat_id!=str(chat['id']):return (callback['id'],'Недоступный чат') if callback else None
     u.active=True
@@ -232,45 +280,66 @@ def handle(s,update,allow_all,allowed_users):
         text=(message.get('text') or '').strip()
         command=text.split()[0].split('@')[0] if text else ''
         if command in {'/start','/menu','/cancel'}:
-            reset();reply('Протоколы и поручения\nВы видите только свои встречи. Отправьте ссылку Телемоста или выберите действие.',menu(user));return None
+            reset();reply(*home(s,user));return None
         if command=='/meetings':reply(*meetings_view(s,user));return None
         if command=='/tasks':reply(*tasks_view(s,user,'open',0));return None
-        if command=='/status':reply(*status_view(s,user));return None
+        if command=='/status':reply(*home(s,user));return None
         if command in {'/telemost','/new'}:
-            set_dialog(s,user,'link',{});reply('Отправьте прямую ссылку https://telemost.yandex.ru/j/…',keyboard([[button('Отмена','v1:cancel')]]));return None
+            live_callback(s,user,['v2','liveconnect'],reply);return None
         if command=='/help':reply(help_text(),menu(user));return None
         if message.get('document') or message.get('audio') or message.get('voice') or message.get('video'):
-            reply('Записи загружаются через локальное приложение. Бот принимает ссылки Телемоста и команды управления.',menu(user));return None
-        if d and d.step=='title':
+            reply('Для аудиофайлов откройте Recap. СветЛановна принимает ссылки Телемоста.',menu(user));return None
+        if d and d.step=='title' and d.data.get('ui')==2:
             if not text or len(text)>200:reply('Введите название длиной от 1 до 200 символов.');return None
             d=set_dialog(s,user,'record',{**d.data,'title':text,'title_from_telemost':False});reply(*recording_form(d));return None
         if re.fullmatch(r'https://telemost\.yandex\.(ru|com)/j/[A-Za-z0-9_-]{8,128}',text):
-            d=set_dialog(s,user,'record',{'url':text,'title':'Название из Телемоста','title_from_telemost':True,'duration_minutes':60,'types':list(reports.DEFAULT_TYPES)})
+            prior=existing_recording(s,user,text)
+            if prior:
+                reset()
+                if not owned(s,user,'session',prior.session_id):reply('Запуск не повторяю. Владелец записи требует проверки.',menu(user))
+                else:reply(*card_view(s,user,prior.snapshot or {'id':prior.session_id,'status':'starting'}))
+                return None
+            d=set_dialog(s,user,'record',{'url':text,'title':'Название из Телемоста','title_from_telemost':True,'duration_minutes':60,'ui':2})
             reply(*recording_form(d));return None
         reply('Отправьте прямую ссылку Телемоста или выберите действие. '+('Диалог завершён.' if d is None else ''),menu(user));return None
-    data=callback.get('data','');parts=data.split(':')
+    data=callback.get('data','')
+    if not isinstance(data,str) or len(data.encode())>64:
+        return callback['id'],'Кнопка устарела. Откройте /menu.'
+    parts=data.split(':')
     try:
         if parts[0] in {'p','d'} and len(parts)==3:
             a=locked_action(s,parts[1])
             if not a or not owned(s,user,'meeting',a.meeting_id):raise ValueError('access')
             change_status(s,a,int(parts[2]),'in_progress' if parts[0]=='p' else 'done','telegram:'+user)
             reply(*tasks_view(s,user,'open',0));return callback['id'],'Статус сохранён'
-        if len(parts)<2 or parts[0]!='v1':raise ValueError('command')
+        if len(parts)<2:raise ValueError('command')
         op=parts[1]
+        if parts[0]=='v2':
+            if live_callback(s,user,parts,reply) or telegram_results.callback(s,user,parts,update['update_id'],reply):
+                return callback['id'],'Готово'
+            if op not in {'confirm','back','partial','ops_yes','launch','title','duration','minutes'}:raise ValueError('command')
+        elif parts[0]!='v1' or op in {'confirm','back','partial','ops_yes','launch','title','duration','minutes'}:
+            raise ValueError('command')
+        if op in {'ops','ops_stop','ops_yes','dur_extend','dur_stop'}:
+            from app.recording_supervision import callback as supervision_callback
+            supervision_callback(s,user,op,parts,update['update_id'],reply)
+            return callback['id'],'Запрос проверен'
         if op in {'repair','repair_yes','repair_no'}:
             from app.recovery_control import callback as repair_callback
             repair_callback(s,user,op,parts,d,update['update_id'],reply)
             return callback['id'],'Запрос проверен'
-        if op in {'menu','cancel'}:reset();reply('Главное меню',menu(user))
+        if op in {'menu','cancel'}:reset();reply(*home(s,user))
         elif op=='help':reply(help_text(),menu(user))
-        elif op=='new':set_dialog(s,user,'link',{});reply('Отправьте прямую ссылку Телемоста.',keyboard([[button('Отмена','v1:cancel')]]))
+        elif op=='new':live_callback(s,user,['v2','liveconnect'],reply)
         elif op=='meetings':reply(*meetings_view(s,user,page_number(parts[2])))
         elif op=='tasks':reply(*tasks_view(s,user,parts[2],page_number(parts[3])))
-        elif op=='status':reply(*status_view(s,user))
+        elif op=='status':reply(*home(s,user))
         elif op=='session':
             sid=str(UUID(parts[2]))
             if not owned(s,user,'session',sid):raise ValueError('access')
             c=s.get(TelegramCard,sid)
+            if not c or c.user_id!=user or (c.snapshot or {}).get('id',sid)!=sid:raise ValueError('access')
+            if (c.snapshot or {}).get('status') not in TERMINAL:c.settled=False
             reply(*card_view(s,user,c.snapshot if c and c.snapshot else {'id':sid,'status':'starting'}))
         elif op=='m':
             rid=str(UUID(parts[2]))
@@ -298,65 +367,34 @@ def handle(s,update,allow_all,allowed_users):
                 s.add(TelegramEvent(event_key='export:'+str(update['update_id']),user_id=user,method='sendDocument',payload={'chat_id':u.chat_id,'meeting_id':mid,'section':section}))
                 return callback['id'],'Файл готовится к отправке'
         elif op=='types':
-            rid=str(UUID(parts[2]))
-            if not owned(s,user,'meeting',rid):raise ValueError('access')
-            d=set_dialog(s,user,'reports',{'meeting_id':rid,'types':list(reports.DEFAULT_TYPES)})
-            reply(*types_view(d))
-        elif op in {'stop','stop_yes','retry','retry_yes'}:
-            sid=str(UUID(parts[2]))
-            if not owned(s,user,'session',sid):raise ValueError('access')
-            if op in {'stop','retry'}:
-                if op=='stop':
-                    card=s.get(TelegramCard,sid)
-                    state=card.snapshot if card and card.snapshot else {'id':sid,'status':'starting'}
-                    title=('Остановить запись выбранной встречи?\n\n'+'\n'.join(session_summary(state))+
-                           '\n\nПодтвердите: встреча закончилась. Можно остановить запись и обработать сохраненное.')
-                else:
-                    title='Передать сохранённый файл? Если запись неполная, выводы будут относиться только к сохранённой части.'
-                reply(title,keyboard([[button('Подтвердить',f'v1:{op}_yes:{sid}')],[button('Назад','v1:status')]]))
-            else:
-                if op=='stop_yes':
-                    start_cmd=s.scalar(select(TelegramCommand).where(TelegramCommand.id==sid,TelegramCommand.user_id==user).with_for_update())
-                    if start_cmd and start_cmd.status=='pending':start_cmd.status='cancelled'
-                s.add(TelegramCommand(update_id=update['update_id'],user_id=user,kind='stop' if op=='stop_yes' else 'import',body={'session_id':sid}))
-                reply('Команда принята. Статус обновится в карточке.',menu(user))
-        elif op in {'launch','title','duration','minutes','choose','pick','chosen'}:
-            if not d or d.revision!=parts[2] or d.step not in {'record','title','duration','reports'}:raise ValueError('expired')
+            reply(*telegram_results.options(s,user,str(UUID(parts[2]))))
+        elif op in {'stop','confirm','back','partial'}:
+            from app.telegram_confirm import confirm
+            confirm(s,user,parts,d,update['update_id'],reply)
+        elif op in {'launch','title','duration','minutes'}:
+            if (not d or d.revision!=parts[2] or d.data.get('ui')!=2 or len(parts)!=(4 if op=='minutes' else 3)
+                or d.step!=('duration' if op=='minutes' else 'record')):raise ValueError('expired')
             if op=='launch':
                 if d.step!='record':raise ValueError('step')
-                types=reports.selected_types(d.data['types']);cid=str(uuid4())
-                s.add(TelegramCommand(id=cid,update_id=update['update_id'],user_id=user,kind='start',body={'url':d.data['url'],'title':d.data['title'],'title_from_telemost':d.data.get('title_from_telemost',True),'duration_minutes':d.data['duration_minutes'],'analysis_types':types,'recording_authorized':True,'command_key':cid}))
+                prior=existing_recording(s,user,d.data['url'])
+                if prior:
+                    reset();reply(*card_view(s,user,prior.snapshot or {'id':prior.session_id,'status':'starting'}))
+                    return callback['id'],'Открыта существующая сессия'
+                cid=str(uuid4())
+                s.add(TelegramCommand(id=cid,update_id=update['update_id'],user_id=user,kind='start',body={'url':d.data['url'],'title':d.data['title'],'title_from_telemost':d.data.get('title_from_telemost',True),'duration_minutes':d.data['duration_minutes'],'analysis_types':['tldr'],'recording_authorized':True,'command_key':cid}))
                 s.add(TelegramResource(kind='session',resource_id=cid,user_id=user));s.add(TelegramCard(session_id=cid,user_id=user))
-                reset();reply('Запуск поставлен в очередь. Карточка появится после ответа агента.',menu(user))
+                s.add(TelegramResource(kind='brief',resource_id=cid,user_id=user))
+                reset();reply('Проверяю возможность подключения. Запись еще не подтверждена.',menu(user))
             elif op=='title':
                 if 'url' not in d.data:raise ValueError('step')
                 d.step='title';reply('Напишите название встречи.',keyboard([[button('Отмена','v1:cancel')]]))
             elif op=='duration':
                 if 'url' not in d.data:raise ValueError('step')
-                d.step='duration';reply('Ожидаемая длительность встречи. Это не время автоматического выхода:',keyboard([[button(f'{n} минут',f'v1:minutes:{d.revision}:{n}')] for n in (15,30,60,90,120)]+[[button('Отмена','v1:cancel')]]))
+                d.step='duration';d.revision=str(uuid4());reply('Ожидаемая длительность встречи. Это не время автоматического выхода:',keyboard([[button(f'{n} минут',f'v2:minutes:{d.revision}:{n}')] for n in (15,30,60,90,120)]+[[button('Отмена','v1:cancel')]]))
             elif op=='minutes':
                 n=int(parts[3])
                 if d.step!='duration' or n not in {15,30,60,90,120}:raise ValueError('minutes')
-                d.data={**d.data,'duration_minutes':n};d.step='record';reply(*recording_form(d))
-            elif op=='choose':reply(*types_view(d,page_number(parts[3])))
-            elif op=='pick':
-                index=int(parts[3]);items=reports.catalog()
-                if not 0<=index<len(items):raise ValueError('type')
-                tid=items[index]['id'];types=list(d.data['types'])
-                types.remove(tid) if tid in types else types.append(tid)
-                d.data={**d.data,'types':types};reply(*types_view(d,index//6))
-            elif op=='chosen':
-                types=reports.selected_types(d.data['types'])
-                if d.step=='reports':
-                    rid=d.data['meeting_id']
-                    if not owned(s,user,'meeting',rid):raise ValueError('access')
-                    m=s.scalar(select(Meeting).where(Meeting.id==rid).with_for_update())
-                    if not m or not m.transcript:reply('Дождитесь готовности транскрипта.',keyboard([[button('Обновить',f'v1:m:{rid}')]]));return callback['id'],'Транскрипт ещё не готов'
-                    reports.enqueue(s,m,types)
-                    for card in s.scalars(select(TelegramCard).where(TelegramCard.user_id==user,TelegramCard.snapshot['meeting_id'].as_string()==rid)):
-                        card.settled=False
-                    reset();reply('Выбранные разборы поставлены в очередь.',keyboard([[button('Статус',f'v1:m:{rid}')]]))
-                else:d.step='record';reply(*recording_form(d))
+                d.data={**d.data,'duration_minutes':n};d.step='record';d.revision=str(uuid4());reply(*recording_form(d))
         else:raise ValueError('command')
     except (ValueError,IndexError,KeyError):
         return callback['id'],'Кнопка недоступна или устарела. Откройте /menu.'
@@ -370,28 +408,21 @@ def page_number(value):
 
 
 def help_text():
-    return ('Отправьте ссылку Телемоста, выберите название, длительность и разборы, затем подтвердите разрешение записи. '
-        'Ассистента нужно впустить во встречу. Один ассистент обслуживает одну встречу одновременно.\n\n'
-        'Вход открыт всем, но каждый видит только свои материалы. '
-        'Бот показывает статусы и утверждённые поручения; по вашей команде отправляет Markdown своей встречи по разделам. Эти файлы передаются через Telegram. Исходные записи и AI-обработка остаются локальными. '
-        'Кнопки управления не запускают отправку материалов другим пользователям.\n\n/menu — меню, /cancel — отменить незавершённый диалог.')
+    return ('СветЛановна · живые встречи\nПришлите ссылку Телемоста. Сначала получите разрешение всех участников. '
+            'Впустите ассистента в звонок. Для остановки откройте карточку записи.\n\n'
+            'Краткий итог придет в этот чат. Выберите дополнительные отчеты после итога. '
+            'Файлы передаются через Telegram. Для загрузки аудио откройте Recap.\n\n'
+            'Поручения из черновика утверждает человек в локальном приложении. '
+            '/cancel закрывает диалог и не прерывает запись.')
 
 
-def status_view(s,user):
-    rows=list(s.scalars(select(TelegramResource).where(TelegramResource.user_id==user,TelegramResource.kind=='session').order_by(TelegramResource.created_at.desc()).limit(5)))
-    buttons=[[button('Сессия '+r.resource_id[:8],f'v1:session:{r.resource_id}')] for r in rows]
-    # Status snapshots are rendered by the background loop, never fetched during a DB callback transaction.
-    buttons += [[button('Мои встречи','v1:meetings:0'),button('Главное меню','v1:menu')]]
-    return 'Ваши сессии записи. Живые карточки обновляются автоматически.' if rows else 'Активных сессий пока нет.',keyboard(buttons)
-
-
-def card_view(s,user,state):
+def base_card_view(s,user,state):
     sid=state['id'];status=state['status'];rows=[]
     lines=session_summary(state)
     stale=state.get('_agent_issue') or state.get('_stop_uncertain')
     if status=='recording' and state.get('recording_issue'):
         lines.append('Последняя проверка выявила проблему с записью.' if stale else 'Ассистент во встрече. Есть проблема с записью.')
-    if state.get('chunks'):lines.append(f"На диске: {state['chunks']} частей аудио")
+    if state.get('chunks'):lines.append(f"Сохранено фрагментов · {state['chunks']}")
     if not stale and state.get('capture_health') == 'rotating':
         lines.append('Сохраняем очередной файл. Запись звука продолжается.')
     if not stale and state.get('capture_health') in {'native_stopped','rotation_failed','ui_unavailable'}:
@@ -402,39 +433,60 @@ def card_view(s,user,state):
     if state.get('capture_health') in {'failed','delayed','unavailable'}:
         lines.append('Аварийное сохранение недоступно или задерживается; состояние штатной записи показано выше.')
     if status=='failed':
-        errors={'agent_busy':'Ассистент занят другой встречей. Попробуйте позже.',
+        errors={'recording_import_rejected':'Импорт отклонен. Сохраненный файл требует проверки. Новая запись не нужна.',
+                'agent_busy':'Основной ассистент занят записью или завершением другой встречи. Этот запуск отклонён. Резервный рекордер не подключён к автоматическому запуску из Telegram.',
+                'start_key_conflict':'Параметры этой команды отличаются от уже принятого запуска. Новый запуск не подтверждён; требуется проверка команды.',
+                'start_conflict':'Сервис отклонил конфликтующий запуск. Причина занятости не подтверждена; требуется проверка.',
+                'start_rejected':'Сервис отклонил запуск. Проверьте параметры и разрешение записи.',
                 'waiting_room_timeout':'Не дождались допуска. Проверьте встречу и подключите ассистента заново.',
                 'import_key_conflict':'Параметры повторного импорта отличаются. Нужна проверка в приложении.',
                 'native_rotation_failed':'Не удалось продолжить запись. Проверьте сохраненную часть в приложении.',
                 'continuous_recording_invalid':'Не удалось проверить полную аудиозапись. Проверьте сохраненную часть в приложении.',
                 'start_result_unknown':'Результат запуска не подтверждён. Проверяем прежнюю сессию; не создавайте новый запуск до проверки.'}
         lines.append(errors.get(state.get('error_code'),'Подключение или запись прерваны. Проверьте встречу и попробуйте новый запуск.'))
+        if state.get('error_code')=='agent_busy':
+            for other in s.scalars(select(TelegramCard).where(TelegramCard.user_id==user,TelegramCard.session_id!=sid,
+                    TelegramCard.snapshot['status'].as_string().not_in(TERMINAL)).order_by(TelegramCard.updated_at.desc()).limit(5)):
+                snapshot=other.snapshot or {}
+                if snapshot.get('status') in SESSION_LABELS and snapshot['status'] not in TERMINAL and owned(s,user,'session',other.session_id):
+                    rows.append([button('Открыть: '+(snapshot.get('title') or 'текущая сессия')[:40],f'v1:session:{other.session_id}')])
     if status not in TERMINAL and status not in {'saved','uploading','finishing','stopping'}:
         rows.append([button('Завершить и обработать',f'v1:stop:{sid}')])
-    if status in {'partial_saved','upload_uncertain'}:
-        rows.append([button('Обработать сохранённую часть' if status=='partial_saved' else 'Повторить передачу',f'v1:retry:{sid}')])
+    if status=='partial_saved' and state.get('recording_complete') is False and not s.get(RecordingImport,sid):
+        rows.append([button('Обработать сохраненную часть…',f'v2:partial:{sid}')])
     mid=state.get('meeting_id')
     if mid and owned(s,user,'meeting',mid):
         m=s.get(Meeting,mid)
         if m:
             lines.append(MEETING_LABELS.get(m.status,'Обработка'))
             analysis=reports.state(s,mid)
-            lines.append(f"Разборы: {analysis['completed']}/{analysis['total']} · {REPORT_LABELS.get(analysis['status'],'ожидание')}")
-            rows.append([button('Встреча и разборы',f'v1:m:{mid}')])
-    rows.append([button('Главное меню','v1:menu')])
+            lines.append(f"Отчеты · готово {sum(r['status']=='ready' for r in analysis['reports'])} из {len(analysis['reports'])}")
+            rows.append([button('Встреча и отчеты',f'v1:m:{mid}')])
+    rows.append([button('Обновить',f'v1:session:{sid}'),button('Главное меню','v1:menu')])
     return '\n'.join(lines),keyboard(rows)
 
 
-def command_one(client):
+def command_one(client,allowed_users=None):
     with Session.begin() as s:
         cmd=s.scalar(select(TelegramCommand).where(TelegramCommand.status=='pending',TelegramCommand.next_attempt<=now()).order_by(TelegramCommand.next_attempt).with_for_update(skip_locked=True).limit(1))
         if not cmd:return False
         user=s.get(TelegramUser,cmd.user_id)
-        if not user or not user.active:cmd.status='cancelled';return True
+        if (not user or not user.active or user.user_id!=user.chat_id
+                or (allowed_users is not None and cmd.user_id not in allowed_users)):
+            cmd.status='cancelled';return True
+        if cmd.kind=='operator_stop':
+            from app.recording_supervision import dispatch_stop
+            return dispatch_stop(s,cmd,client)
         if cmd.kind in {'repair_prepare','repair'}:
             from app.recovery_control import dispatch as dispatch_repair
             return dispatch_repair(s,cmd,client)
-        sid=cmd.id if cmd.kind=='start' else cmd.body['session_id']
+        target=cmd.body.get('confirmed_target')
+        if not (cmd.kind=='start' or (cmd.kind=='stop' and target in {'entry','recording'})
+                or (cmd.kind=='import' and target=='partial')):
+            cmd.status='failed';return True
+        sid=cmd.id if cmd.kind=='start' else cmd.body.get('session_id')
+        if not sid or (cmd.kind=='import' and (cmd.attempts or s.get(RecordingImport,sid))):
+            cmd.status='cancelled';return True
         if not owned(s,cmd.user_id,'session',sid):cmd.status='failed';return True
         cmd.attempts+=1
         try:
@@ -443,8 +495,9 @@ def command_one(client):
                 if response.status_code==404:
                     response=client.post(API+'/api/telemost/sessions',json=cmd.body)
             else:
-                response=client.post(API+'/api/telemost/sessions/'+sid+('/stop' if cmd.kind=='stop' else '/import'),json={})
-            if cmd.kind=='stop' and response.status_code==404:
+                endpoint={'entry':'cancel-entry','recording':'stop','partial':'accept-partial'}[target]
+                response=client.post(API+'/api/telemost/sessions/'+sid+'/'+endpoint,json={})
+            if cmd.kind=='stop' and target=='recording' and response.status_code==404:
                 uncertain_stop(s,sid,'session_missing')
                 command_retry(s,cmd)
                 return True
@@ -463,8 +516,11 @@ def command_one(client):
                 cmd.status='failed'
                 if cmd.kind=='start':
                     card=s.get(TelegramCard,sid)
-                    card.snapshot={'id':sid,'status':'failed','error_code':'agent_busy' if error.response.status_code==409 else 'start_rejected'}
-                emit(s,cmd.user_id,'command-error:'+cmd.id,'Команда не выполнена. Ассистент может быть занят или состояние записи уже изменилось.',menu())
+                    if card:
+                        card.snapshot={'id':sid,'title':cmd.body.get('title'),'status':'failed','error_code':start_rejection(error.response)}
+                        card.settled=False
+                else:
+                    emit(s,cmd.user_id,'command-error:'+cmd.id,'Команда не выполнена. Состояние записи могло измениться; откройте её карточку.',keyboard([[button('Открыть сессию',f'v1:session:{sid}')]]))
             else:
                 if cmd.kind=='stop':uncertain_stop(s,sid,'unavailable')
                 command_retry(s,cmd)
@@ -475,6 +531,18 @@ def command_one(client):
 
 
 def command_retry(s,cmd):
+    if cmd.kind=='import':
+        # The POST may have succeeded. Never replay it on a timeout.
+        cmd.status='failed'
+        sid=cmd.body['session_id']
+        card=s.get(TelegramCard,sid)
+        if card:
+            card.snapshot={**card.snapshot,'_agent_issue':'unavailable'}
+            card.settled=False
+        emit(s,cmd.user_id,'import-unknown:'+cmd.id,
+             'Подтверждения импорта пока нет. Повторную задачу не создаю.',
+             keyboard([[button('Проверить импорт','v2:liveimport:'+sid)]]))
+        return
     # Continue reconciliation of an uncertain start; never issue a new UUID automatically.
     cmd.next_attempt=now()+timedelta(seconds=min(120,5*2**min(cmd.attempts,5)))
     if cmd.attempts==3:
@@ -521,18 +589,44 @@ def watch_cards(client):
                 state=confirmed_snapshot(state,card.snapshot)
             else:
                 state=card.snapshot
+            if state.get('id')!=sid:continue
             card.snapshot=state
             from app.recovery_notifications import queue_recovery_notice
             queue_recovery_notice(s, state.get("recovery_event"))
             mid=state.get('meeting_id')
-            if mid and s.get(Meeting,mid):
+            push=owned(s,card.user_id,'brief',sid)
+            if mid:
+                receipt=s.get(RecordingImport,sid)
                 resource=s.get(TelegramResource,('meeting',mid))
-                if resource and resource.user_id!=card.user_id:continue
+                if (not receipt or receipt.meeting_id!=mid or s.get(RecapImport,sid)
+                        or (resource and resource.user_id!=card.user_id)):
+                    # Do not infer the destination from an unverified recorder response.
+                    emit(s,card.user_id,'binding-error:'+sid,
+                         'Не удалось подтвердить связь встречи и записи. Итог не отправлен.')
+                    continue
                 if not resource:s.add(TelegramResource(kind='meeting',resource_id=mid,user_id=card.user_id));s.flush()
             text,markup=card_view(s,card.user_id,state)
             fp=hashlib.sha256(json.dumps([text,markup],ensure_ascii=False).encode()).hexdigest()
             m=s.get(Meeting,mid) if mid else None
             analysis=reports.state(s,mid) if m else None
+            if push and analysis:
+                summary=next((r for r in analysis['reports'] if r['id']=='tldr'),None)
+                if summary and summary['status']=='ready' and (summary['content'] or '').strip():
+                    # Supersede a delayed status snapshot, especially after Telegram 429.
+                    for old_card in s.scalars(select(TelegramEvent).where(
+                            TelegramEvent.card_id==sid, TelegramEvent.status=='pending')):
+                        old_card.status='cancelled'
+                    telegram_results.schedule(s,card.user_id,mid,sid=sid)
+                    card.settled=True
+                    continue
+                if (m.status=='failed' and not m.transcript) or not summary or summary['status'] in {'failed','ready'}:
+                    emit(s,card.user_id,'brief-unavailable:'+mid,
+                         'Краткий итог не готов. Проверьте обработку встречи.',
+                         keyboard([[button('К встрече','v1:m:'+mid)]]))
+                    card.settled=True
+                    continue
+                # A ready transcript is not a result. Wait for the short draft.
+                if m.status in {'ready','failed'}:continue
             stage=json.dumps([state['status'],state.get('capture_health'),m.status if m else None,analysis['status'] if analysis else None,state.get('_agent_issue'),state.get('_stop_uncertain')])
             pending=s.scalar(select(TelegramEvent.id).where(TelegramEvent.card_id==sid,TelegramEvent.status=='pending'))
             if not pending and fp!=card.fingerprint and (stage!=card.stage or (now()-card.updated_at).total_seconds()>=60):

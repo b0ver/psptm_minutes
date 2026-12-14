@@ -7,8 +7,8 @@ class Participant(BaseModel):
     name:str=Field(min_length=1,max_length=200)
     role:Literal['participant','moderator','organizer','presenter']='participant'
 class Turn(BaseModel):
-    start:float=Field(ge=0,le=8000,allow_inf_nan=False)
-    end:float=Field(ge=0,le=8000,allow_inf_nan=False)
+    start:float=Field(ge=0,allow_inf_nan=False)
+    end:float=Field(ge=0,allow_inf_nan=False)
     names:list[str]=Field(max_length=100)
     @field_validator('names')
     @classmethod

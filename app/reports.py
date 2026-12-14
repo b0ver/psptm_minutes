@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 import httpx
-from sqlalchemy import select, func
+from sqlalchemy import case, select, func
 
 from app.ai import ProcessingError, normalize, validate_endpoint, verify_model
 from app.db import Session, Meeting, MeetingAnalysis, MeetingReport, now
@@ -43,6 +43,23 @@ def selected_types(types):
     return list(dict.fromkeys(types))
 
 
+def fail_upstream(s, meeting):
+    """Terminalize this meeting's waiting jobs only; never sweep historical rows."""
+    if meeting.status != 'failed' or meeting.transcript:
+        return False
+    job = s.scalar(select(MeetingAnalysis).where(
+        MeetingAnalysis.meeting_id == meeting.id).with_for_update())
+    if job is None or job.status != 'queued':
+        return False
+    job.status, job.step, job.error_code = 'failed', 'upstream_failed', 'analysis_upstream_failed'
+    job.updated_at = now()
+    for report in s.scalars(select(MeetingReport).where(
+            MeetingReport.meeting_id == meeting.id, MeetingReport.status == 'queued')):
+        report.status, report.error_code = 'failed', 'analysis_upstream_failed'
+        report.updated_at = now()
+    return True
+
+
 def enqueue(s, meeting, types, meeting_date=None, participants=''):
     # Callers lock the parent meeting to serialize requests and initial creation.
     types = selected_types(types)
@@ -63,6 +80,10 @@ def enqueue(s, meeting, types, meeting_date=None, participants=''):
             needed = True
     if needed and job.status != 'processing':
         job.status, job.error_code = 'queued', None
+        if job.step == 'upstream_failed':
+            job.step = 'waiting_transcript'
+    s.flush()
+    fail_upstream(s, meeting)
     return job
 
 
@@ -435,8 +456,15 @@ def render_report(name, facts, llm):
 
 def process_analysis_one(llm_factory=LocalLLM):
     with Session.begin() as s:
+        # Match the watchdog's runnable queue. CASE protects json_array_length
+        # on JSON null/scalars, irrespective of the planner's predicate order.
+        segment_count = case(
+            (func.json_typeof(Meeting.transcript) == 'array', func.json_array_length(Meeting.transcript)),
+            else_=0,
+        )
         job = s.scalar(select(MeetingAnalysis).join(Meeting, Meeting.id == MeetingAnalysis.meeting_id)
-                       .where(MeetingAnalysis.status == 'queued', func.json_typeof(Meeting.transcript) == 'array', Meeting.status.in_(['ready', 'failed']))
+                       .where(MeetingAnalysis.status == 'queued', segment_count > 0,
+                              Meeting.status.in_(['ready', 'failed']))
                        .order_by(Meeting.created_at).with_for_update(of=MeetingAnalysis, skip_locked=True).limit(1))
         if job is None:
             return False

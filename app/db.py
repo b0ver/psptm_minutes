@@ -189,6 +189,25 @@ class TelegramCard(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class RecapImport(Base):
+    __tablename__ = 'recap_imports'
+    session_id: Mapped[str] = mapped_column(ForeignKey('recording_imports.session_id'), primary_key=True)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey('meetings.id'), unique=True)
+    owner: Mapped[str] = mapped_column(String(24))
+
+
+class RecordingSupervision(Base):
+    __tablename__ = 'recording_supervision'
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    observed_status: Mapped[str] = mapped_column(String(24))
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    decision: Mapped[str] = mapped_column(String(24), default='open')
+    command_id: Mapped[str | None] = mapped_column(String(36), unique=True)
+
+
 class MeetingContext(Base):
     __tablename__ = 'meeting_context'
     meeting_id: Mapped[str] = mapped_column(ForeignKey('meetings.id'), primary_key=True)
