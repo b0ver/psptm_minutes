@@ -50,12 +50,12 @@ services:
       DB_PASSWORD_FILE: /run/test-db
       DATA_DIR: /tmp/fixture
       TELEGRAM_ENABLED: "0"
-      PYTHONPATH: /app
+      PYTHONPATH: /candidate
       OPENBLAS_NUM_THREADS: "1"
     command: [python, -B, /fixture/api.py]
     volumes:
-      - ./app:/app/app:ro
-      - ./config:/app/config:ro
+      - ./app:/candidate/app:ro
+      - ./config:/candidate/config:ro
       - ./tests/db-password:/run/test-db:ro
       - ./scripts/four_fixture:/fixture:ro
     tmpfs: ["/tmp:size=256m,mode=1777"]

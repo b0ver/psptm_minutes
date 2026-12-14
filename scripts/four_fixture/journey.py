@@ -6,7 +6,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID
 
 import httpx
 import numpy as np
@@ -29,12 +29,12 @@ if (
 
 path = "/api/telemost/sessions"
 commands = [
-    dict(
-        url=f"https://telemost.yandex.ru/j/fixture_{i}",
-        command_key=str(uuid4()),
-        recording_authorized=True,
-        analysis_types=["tldr"],
-    )
+    {
+        "url": f"https://telemost.yandex.ru/j/fixture_{i}",
+        "command_key": str(UUID(int=i + 1, version=4)),
+        "recording_authorized": True,
+        "analysis_types": ["tldr"],
+    }
     for i in range(5)
 ]
 ids = {b["command_key"] for b in commands[:4]}
@@ -58,14 +58,21 @@ with (
     httpx.Client(base_url="http://127.0.0.1:8080", timeout=20, trust_env=False) as client,
     ThreadPoolExecutor(4) as threads,
 ):
-    assert client.get(path).raise_for_status().json() == []
-    starts = list(threads.map(lambda b: client.post(path, json=b).status_code, commands[:4]))
-    print("starts", starts)
-    assert starts == [202] * 4
+    if sys.argv[1] == "start":
+        assert client.get(path).raise_for_status().json() == []
+        starts = list(threads.map(lambda b: client.post(path, json=b).status_code, commands[:4]))
+        print("starts", starts)
+        assert starts == [202] * 4
+        before = wait(client, "recording")
+        assert client.post(path, json=commands[4]).status_code == 409
+        assert client.post(path, json=commands[0]).json()["id"] == commands[0]["command_key"]
+        print("four_recording fifth_rejected replay_ok")
+        sys.exit(0)
+    assert sys.argv[1] == "resume"
     before = wait(client, "recording")
-    assert client.post(path, json=commands[4]).status_code == 409
     assert client.post(path, json=commands[0]).json()["id"] == commands[0]["command_key"]
-    print("four_recording fifth_rejected replay_ok")
+    assert client.post(path, json=commands[4]).status_code == 409
+    print("routes_after_restart_ok")
     time.sleep(12)
     after = wait(client, "recording")
     initial = {r["id"]: r["chunks"] or 0 for r in before}

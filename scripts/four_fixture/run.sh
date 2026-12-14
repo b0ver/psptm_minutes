@@ -20,4 +20,18 @@ if ! "${dc[@]}" up -d --wait --wait-timeout 80 --pull never --no-build >init.log
     "${dc[@]}" ps -a --format '{{.Service}} {{.State}} {{.Health}}'
     exit 1
 fi
-timeout 190 "${dc[@]}" exec -T api python -Bu /fixture/journey.py </dev/null
+journey() {
+    timeout 190 "${dc[@]}" exec -T api python -Bu /fixture/journey.py "$1" </dev/null
+}
+journey start
+api=$("${dc[@]}" ps -q api)
+started=$(docker inspect -f '{{.State.StartedAt}}' "$api")
+"${dc[@]}" restart --no-deps api
+for _ in {1..30}; do
+    [[ $(docker inspect -f '{{.State.Health.Status}}' "$api") == healthy ]] && break
+    sleep 1
+done
+[[ $(docker inspect -f '{{.State.Health.Status}}' "$api") == healthy ]]
+[[ $(docker inspect -f '{{.State.StartedAt}}' "$api") != "$started" ]]
+journey resume
+timeout 30 "${dc[@]}" exec -T -e PYTHONPATH=/app -e MINUTES_RECORDERS=1 -e PGOPTIONS=-cdefault_transaction_read_only=on api python -Bu /fixture/legacy.py </dev/null
