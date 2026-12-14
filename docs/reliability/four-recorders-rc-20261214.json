@@ -1,0 +1,75 @@
+{
+  "revision": "4723f3ceff6d4b01f5b5cec1f2df9f95fd692647",
+  "platform": "linux/amd64",
+  "stage": "offline_candidate",
+  "production_deployed": false,
+  "registry_manifest": null,
+  "local_image_ids": {
+    "runtime": "sha256:f56498978dbdd01b9e887c2ee6fa140f330e478ac91cf10d1051e1d309a2e06e",
+    "gpu": "sha256:2fc5042f93a50585a0acc6d2d564771b94a3f1dd8bc32affb2d40a3f132b31c8",
+    "telemost": "sha256:52f1966a9c995b5e137f87a464c0bae107b66bdcd0bfdc09a39bd872f8cc43eb"
+  },
+  "docker_tests": {
+    "passed": 736,
+    "failed": 0,
+    "warnings": 2,
+    "seconds": 65.78
+  },
+  "compose_render_only": {
+    "services": 14,
+    "modes": [
+      0,
+      1
+    ],
+    "synthetic_references": true
+  },
+  "browser_test": {
+    "network": "loopback",
+    "pages": "synthetic",
+    "real_clock": true,
+    "recorder_count": 4,
+    "api_restart": true,
+    "fifth_rejected": true,
+    "automatic_finish_count": 1,
+    "empty_confirmed_seconds": 120,
+    "return_timer_after_reset_seconds": 33,
+    "three_continuing_until_manual_finish": true,
+    "complete_imports": 4,
+    "distinct_audio_hashes": 4,
+    "tone_windows_passed": 2135,
+    "tone_windows_failed": 0,
+    "serial_worker": "synthetic_tone_identification",
+    "gpu_image": "cpu_decode_only",
+    "previous_runtime_readback": 4,
+    "temporary_files_cleanup": "verified_after_uid_retry"
+  },
+  "pending": [
+    "real_room_counter_semantics_and_four_simultaneous_rooms",
+    "real_sequential_speech_recognition_and_delivery_for_four_meetings",
+    "release_ci_and_published_digests",
+    "managed_staging_upgrade_and_complete_rollback"
+  ],
+  "source_files_verified": {
+    "runtime": 66,
+    "gpu": 66,
+    "telemost": 32
+  },
+  "recorder_probes": {
+    "zero_exit": [
+      "dom",
+      "recording_controls",
+      "lifecycle",
+      "checkpoint_scope",
+      "browser_session",
+      "observer",
+      "probe",
+      "watchdog_run"
+    ],
+    "rollover": {
+      "wrapper": "timeout_215s",
+      "final_receipt": "passed",
+      "completed_cases": 22,
+      "exit_gate": "not_passed"
+    }
+  }
+}
