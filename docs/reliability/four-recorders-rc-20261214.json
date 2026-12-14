@@ -1,7 +1,7 @@
 {
   "revision": "4723f3ceff6d4b01f5b5cec1f2df9f95fd692647",
   "platform": "linux/amd64",
-  "stage": "offline_candidate",
+  "stage": "isolated_two_room_capture",
   "production_deployed": false,
   "registry_manifest": null,
   "local_image_ids": {
@@ -54,7 +54,23 @@
     "recognition_and_llm": "stub",
     "managed_release": false
   },
+  "two_room_live": {
+    "api_starts": 2,
+    "minimum_overlap_seconds": 180,
+    "observed_other_participant": [true, false],
+    "chunks_before_first_stop": [18, 18],
+    "chunks_before_second_stop": [19, 20],
+    "final_chunks": [19, 21],
+    "distinct_files_verified": 2,
+    "complete_receipts": 2,
+    "idle_slots_at_end": 4,
+    "stop_method": "individual_api_stop",
+    "stt_attempts": 0,
+    "staging_stopped": true
+  },
   "pending": [
+    "live_removal_and_release_with_neighbor_recording",
+    "independent_speech_markers_in_both_rooms",
     "real_room_counter_semantics_and_four_simultaneous_rooms",
     "real_sequential_speech_recognition_and_delivery_for_four_meetings",
     "release_ci_and_published_digests",
