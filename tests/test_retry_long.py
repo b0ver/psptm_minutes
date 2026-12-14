@@ -111,3 +111,39 @@ def test_safety(failed, reason, monkeypatch):
     with Session() as s:
         assert s.get(Meeting, mid).status == "failed"
         assert not s.scalar(select(MeetingReport.id).where(MeetingReport.status == "queued"))
+
+
+def test_attach_verified_to_existing_meeting(failed, monkeypatch):
+    import json
+
+    mid = failed["meeting_id"]
+    monkeypatch.delenv("MINUTES_LONG_STT")
+    rows = [{"start": 7300.5, "end": 7302, "text": "fixture"}]
+    payload = json.dumps(rows)
+    with Session() as s:
+        reports_now = {r.id: r.template_id for r in s.scalars(select(MeetingReport))}
+    bundle = {
+        "binding": failed,
+        "reports": reports_now,
+        "payload": payload,
+        "samples": 8340 * 16000,
+        "sha256": hashlib.sha256(payload.encode()).hexdigest(),
+    }
+    for bad in [{"binding": {}}, {"reports": {}}, {"payload": "[]"}, {"samples": 7201 * 16000}]:
+        with pytest.raises(Refused):
+            retry(failed, apply=True, bundle=bundle | bad)
+    assert retry(failed, bundle=bundle) == 5
+    with Session() as s:
+        assert s.get(Meeting, mid).transcript is None
+    assert retry(failed, apply=True, bundle=bundle) == 5
+    with pytest.raises(Refused):
+        retry(failed, apply=True, bundle=bundle)
+
+    def no_stt(_):
+        pytest.fail("duplicate STT")
+
+    assert worker.process_one(no_stt, lambda t: ("fixture", []))
+    with Session() as s:
+        m = s.scalars(select(Meeting)).one()
+        assert m.id == mid and m.transcript == rows and m.status == "ready"
+        assert {r.id: r.template_id for r in s.scalars(select(MeetingReport))} == reports_now

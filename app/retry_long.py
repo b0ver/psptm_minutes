@@ -30,13 +30,44 @@ def require(condition, code):
         raise Refused(code)
 
 
-def retry(binding, *, apply=False):
+def verified_transcript(binding, bundle):
+    # Trusted local operator input only. Never accept this through HTTP.
+    require(bundle["binding"] == binding, "wrong_binding")
+    payload = bundle["payload"]
+    require(
+        hashlib.sha256(payload.encode()).hexdigest() == bundle["sha256"], "bad_transcript_digest"
+    )
+    rows = json.loads(payload)
+    duration = bundle["samples"] / 16000
+    require(
+        7200 < duration <= 21600 and isinstance(rows, list) and 0 < len(rows) <= 100000,
+        "bad_duration_or_count",
+    )
+    previous = 0
+    for row in rows:
+        require(
+            isinstance(row, dict)
+            and set(row) == {"text", "start", "end"}
+            and isinstance(row["text"], str)
+            and row["text"].strip()
+            and "\x00" not in row["text"]
+            and type(row["start"]) in (int, float)
+            and type(row["end"]) in (int, float)
+            and previous <= row["start"] <= row["end"] <= duration,
+            "invalid_transcript",
+        )
+        previous = row["start"]
+    return rows
+
+
+def retry(binding, *, apply=False, bundle=None):
     """Match an independent receipt, never insert a meeting or reset attempt counts."""
     sid = str(UUID(binding["session_id"]))
     mid = str(UUID(binding["meeting_id"]))
     for key in ("recording_sha256", "request_sha256"):
         require(re.fullmatch("[0-9a-f]{64}", binding[key]), "bad_digest")
-    require(not apply or os.getenv("MINUTES_LONG_STT") == "1", "long_stt_disabled")
+    transcript = verified_transcript(binding, bundle) if bundle is not None else None
+    require(not apply or transcript or os.getenv("MINUTES_LONG_STT") == "1", "long_stt_disabled")
     with Session.begin() as s:
         if not apply:
             s.execute(text("SET TRANSACTION READ ONLY"))
@@ -102,7 +133,13 @@ def retry(binding, *, apply=False):
                 hashlib.file_digest(stream, "sha256").hexdigest() == receipt.recording_sha256,
                 "audio_changed",
             )
+        if bundle is not None:
+            require(
+                {r.id: r.template_id for r in reports} == bundle["reports"], "report_set_changed"
+            )
         if apply:
+            if transcript:
+                m.transcript = transcript
             m.status, m.error_code = "queued", None
             stamp = now()
             job.status, job.step, job.error_code, job.updated_at = (
