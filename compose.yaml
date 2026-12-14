@@ -94,6 +94,7 @@ services:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:9b}
       STT_MODEL_PATH: ${STT_MODEL_PATH:-/models/whisper}
+      MINUTES_LONG_STT: ${MINUTES_LONG_STT:-0}
       STT_DEVICE: ${STT_DEVICE:-cpu}
       STT_COMPUTE_TYPE: ${STT_COMPUTE_TYPE:-int8}
     extra_hosts: ["host.docker.internal:host-gateway"]

@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 
 import httpx
@@ -15,7 +16,19 @@ log = logging.getLogger("minutes.worker")
 
 def transcribe(path):
     from app.media import decode_local
-    audio = decode_local(path)
+    try:
+        audio = decode_local(path)
+    except ai.ProcessingError as exc:
+        if exc.code != "recording_exceeds_two_hours" or os.getenv("MINUTES_LONG_STT") != "1":
+            raise
+    else:
+        return _transcribe_short(audio)
+    # Outside the exception handler so the large decoder traceback can be freed.
+    from app.long_audio import transcribe_long
+    return transcribe_long(path, create_model, release_model)
+
+
+def _transcribe_short(audio):
     model = create_model()
     try:
         segments, _ = model.transcribe(audio, language="ru", beam_size=5, vad_filter=True)
