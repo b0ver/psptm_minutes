@@ -43,6 +43,17 @@
     "previous_runtime_readback": 4,
     "temporary_files_cleanup": "verified_after_uid_retry"
   },
+  "offline_upgrade_drill": {
+    "path": ["28bd3d7", "4723f3c", "28bd3d7", "4723f3c"],
+    "concurrent_starts": 4,
+    "fifth_http_status": 409,
+    "rollback_read": 5,
+    "rollback_write": 1,
+    "forward_verified_imports": 6,
+    "synthetic_reports": 30,
+    "recognition_and_llm": "stub",
+    "managed_release": false
+  },
   "pending": [
     "real_room_counter_semantics_and_four_simultaneous_rooms",
     "real_sequential_speech_recognition_and_delivery_for_four_meetings",
