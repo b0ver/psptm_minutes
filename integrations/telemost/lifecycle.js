@@ -27,10 +27,19 @@
     if (result.reason) return result;
     // Chat text or a temporary missing toolbar is never proof of removal.
     const inMeeting = Array.from(document.querySelectorAll('button[aria-label="Выйти из встречи"]')).some(n => n.getBoundingClientRect().width);
-    for (const node of document.querySelectorAll('[role="alert"], [role="heading"], h1, h2, [data-testid="call-ended"], .container_XvwZc .title_dsYpg, .Orb-Snackbar-Body')) {
+    for (const node of document.querySelectorAll('[role="alert"], [role="heading"], h1, h2, [data-testid="call-ended"], .container_XvwZc .title_dsYpg, .Orb-Snackbar-Body, .ui-toast__text')) {
       if (node.closest('[role="log"], [data-testid="chat-messages"], [class*="messagesList"], [class*="MessageList"], .yamb-chat') || !node.getBoundingClientRect().width) continue;
       if (inMeeting && node.matches('h1, h2, [role="heading"]') && !node.closest('.container_XvwZc')) continue;
-      const reason = endScreens.get(normalize(node.textContent).replace(/[.!]$/, ''));
+      const label = normalize(node.textContent).replace(/[.!]$/, '');
+      // Telemost shows this transient system toast after moderator removal.
+      // Do not match arbitrary headings, call names or message previews.
+      if (node.matches('.ui-toast__text')) {
+        if (label === 'вы были удалены со встречи' &&
+            !node.closest('[hidden], [aria-hidden="true"]') &&
+            getComputedStyle(node).visibility === 'visible') return signal('removed');
+        continue;
+      }
+      const reason = endScreens.get(label);
       if (reason) return signal(reason);
     }
     const nodes = messages();
