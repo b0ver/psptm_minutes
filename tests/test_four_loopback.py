@@ -158,7 +158,8 @@ def test_concurrent_recorders(tmp_path, interrupt):
                     active,
                 )
             )
-            assert stops == [202] * 4
+            assert len(active) == (3 if interrupt else 4)
+            assert stops == [202] * len(active)
             states("uploaded")
         with Session() as s:
             routes = list(s.scalars(select(RecorderRoute)))
