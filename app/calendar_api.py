@@ -120,7 +120,8 @@ def listing():
         scheduler = {'available': bool(state and state.last_tick >= now() - timedelta(seconds=90)),
                      'last_tick': state.last_tick if state else None}
         by_id = {sub.id: sub for sub in subs}
-        overlap, until = set(), None
+        from app.recorder_pool import size
+        overlap, windows = set(), []
         for item in items:
             if item.skipped or not item.url or item.status not in {'scheduled', 'paused', 'dispatching', 'started'}:
                 continue
@@ -128,9 +129,13 @@ def listing():
             begins = item.starts_at - timedelta(seconds=sub.lead_seconds)
             ends = min(item.ends_at + timedelta(minutes=10) if item.ends_at else item.starts_at + timedelta(minutes=sub.default_duration),
                        item.starts_at + timedelta(minutes=120))
-            if until and begins < until:
-                overlap.add(item.id)
-            until = max(until, ends) if until else ends
+            windows.append((begins,ends,item.id))
+        active=[]
+        for begins,ends,oid in sorted(windows,key=lambda x:x[0]):
+            active=[end for end in active if end>begins]
+            if len(active)>=size():
+                overlap.add(oid)
+            active.append(ends)
         return {'subscriptions': [subscription_dict(sub) for sub in subs], 'scheduler': scheduler,
                 'occurrences': [{**occurrence_dict(item), 'may_overlap': item.id in overlap} for item in items], 'reasons': REASONS}
 

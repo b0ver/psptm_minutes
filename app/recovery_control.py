@@ -128,7 +128,8 @@ def dispatch(s,cmd,client):
     try:
         key=Path(os.environ['MINUTES_RECOVERY_CONTROL_KEY_FILE']).read_bytes()
         signature=sign(key,'POST',path,body)
-        r=client.post('http://telemost-agent:8090'+path,json=body,headers={'X-Minutes-Control-Signature':signature})
+        from app.recorder_pool import url, slot_for
+        r=client.post(url(slot_for(s,sid))+path,json=body,headers={'X-Minutes-Control-Signature':signature})
         r.raise_for_status();state=r.json()
         if state.get('session_id')!=sid:raise ValueError('session_mismatch')
         if cmd.kind=='repair' and state.get('operation_id')!=cmd.id:raise ValueError('operation_mismatch')

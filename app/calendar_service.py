@@ -122,6 +122,10 @@ async def refresh_subscription(sid):
 
 
 async def agent_request(method, path, body=None):
+    from app import recorder_pool
+    if recorder_pool.size() == 4:
+        async with httpx.AsyncClient(timeout=3, trust_env=False, follow_redirects=False) as client:
+            return await recorder_pool.dispatch(client, method, path, body)
     async with httpx.AsyncClient(base_url='http://telemost-agent:8090', timeout=10,
                                  trust_env=False, follow_redirects=False) as client:
         return await client.request(method, path, json=body)
@@ -231,7 +235,8 @@ async def dispatch(oid, at):
                     raise ValueError('unexpected_session')
                 item.status, item.reason, item.session_snapshot = 'started', None, snapshot
             elif response.status_code == 409:
-                item.status, item.reason = 'dispatching', 'agent_busy'
+                from app.recorder_pool import size
+                item.status, item.reason = ('missed' if size()==4 else 'dispatching'), 'agent_busy'
             elif response.status_code == 503:
                 item.reason = 'agent_unavailable'
             elif 400 <= response.status_code < 500:

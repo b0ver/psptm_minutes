@@ -96,6 +96,10 @@ def _active_slot(s):
     links, meetings or Telegram identities. Do not expose the session key in a button.
     """
     from app.telegram_ui import SESSION_LABELS, TERMINAL
+    from app.recorder_pool import size, occupied
+    if size()==4:
+        busy=occupied(s)
+        return busy[0].session_id if len(busy)==4 else None
     at = now()
     snap = TelegramCard.snapshot
     query = select(TelegramCard.session_id, snap['_agent_confirmed_at'].as_string()).where(
@@ -183,7 +187,8 @@ def check_notifications(s):
         finished = s.scalar(select(TelegramCard.session_id).where(
             TelegramCard.session_id == sid, TelegramCard.snapshot['id'].as_string() == sid, _finished()))
         observed = s.get(RecordingSupervision, sid)
-        if finished or (observed and observed.observed_status in TERMINAL and observed.observed_at >= event.next_attempt):
+        from app.recorder_pool import size
+        if size()==4 or finished or (observed and observed.observed_status in TERMINAL and observed.observed_at >= event.next_attempt):
             event.status, event.next_attempt = 'pending', now()
 
 
@@ -207,7 +212,12 @@ def home(s, user, page=0, completed=False):
     if completed:
         lines = ['СветЛановна · Завершенные']
     else:
-        lines = ['СветЛановна · Телемост', 'Общие места · занято 1 из 1.' if _active_slot(s)
+        from app.recorder_pool import size, occupied
+        if size()==4:
+            lines = ['СветЛановна · Телемост', f'Общие места · занято или ожидает проверки {len(occupied(s))} из 4.',
+                     'Доступность проверю при запуске.']
+        else:
+            lines = ['СветЛановна · Телемост', 'Общие места · занято 1 из 1.' if _active_slot(s)
                  else 'Свободное место пока не подтверждено.',
                  'Бот обслуживает одну встречу одновременно. В плане 4 общих места.']
     if not cards:

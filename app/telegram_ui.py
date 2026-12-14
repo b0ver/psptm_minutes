@@ -14,6 +14,7 @@ from sqlalchemy import select, and_, exists, cast, Date, DateTime, func, literal
 
 from app import reports, telegram_results
 from app.telegram_live import home, card_view, live_callback
+from app.recorder_pool import size
 from app.db import (Session, Meeting, Action, Outbox, TelegramUser, TelegramResource,
                     TelegramDialog, TelegramEvent, TelegramCommand, TelegramCard, RecordingImport, RecapImport, now)
 from app.registry import locked_action, change_status
@@ -152,6 +153,8 @@ def start_rejection(response):
     except (ValueError, AttributeError):
         detail=None
     if response.status_code==409:
+        if detail=='Встреча уже записывается или ожидает подтверждения':
+            return 'room_in_use'
         if detail in ('Агент уже занят встречей. Сначала завершите её.', 'Агент уже занят встречей'):
             return 'agent_busy'
         if detail=='Ключ запуска использован с другими параметрами':
@@ -434,7 +437,8 @@ def base_card_view(s,user,state):
         lines.append('Аварийное сохранение недоступно или задерживается; состояние штатной записи показано выше.')
     if status=='failed':
         errors={'recording_import_rejected':'Импорт отклонен. Сохраненный файл требует проверки. Новая запись не нужна.',
-                'agent_busy':'Основной ассистент занят записью или завершением другой встречи. Этот запуск отклонён. Резервный рекордер не подключён к автоматическому запуску из Telegram.',
+                'room_in_use':'Эта встреча уже занята. Повторный запуск отклонен.',
+                'agent_busy':'Все четыре места заняты или ожидают проверки. Новая запись не началась.' if size()==4 else 'Основной ассистент занят записью или завершением другой встречи. Этот запуск отклонён. Резервный рекордер не подключён к автоматическому запуску из Telegram.',
                 'start_key_conflict':'Параметры этой команды отличаются от уже принятого запуска. Новый запуск не подтверждён; требуется проверка команды.',
                 'start_conflict':'Сервис отклонил конфликтующий запуск. Причина занятости не подтверждена; требуется проверка.',
                 'start_rejected':'Сервис отклонил запуск. Проверьте параметры и разрешение записи.',

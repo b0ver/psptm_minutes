@@ -110,6 +110,7 @@ async def lifespan(app):
     seed = Path('/agent/nssdb')
     if seed.is_dir():
         shutil.copytree(seed, Path.home() / '.pki/nssdb', dirs_exist_ok=True)
+    app.state.inventory_readable = True
     for path in DATA.glob('*/state.json'):
         try:
             state = json.loads(path.read_text())
@@ -119,6 +120,7 @@ async def lifespan(app):
                 persist(sid, recovery_pending=True)
                 tasks[sid] = asyncio.create_task(startup_recovery(sid))
         except (ValueError, KeyError, OSError):
+            app.state.inventory_readable = False
             continue
     yield
     # Give the browser a chance to finish its native download on orderly shutdown.
@@ -134,6 +136,14 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 @app.get('/healthz')
 def health():
     return {'status': 'ok'}
+
+
+@app.get('/capacity')
+async def capacity():
+    idle = (getattr(app.state, 'inventory_readable', False) and not tasks
+            and all(s['status'] in TERMINAL and not s.get('recovery_pending')
+                    for s in sessions.values()))
+    return {'slot': int(os.environ.get('MINUTES_SLOT', '1')), 'idle': idle}
 
 
 @app.get('/sessions')

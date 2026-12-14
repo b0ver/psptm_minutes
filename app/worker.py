@@ -26,7 +26,7 @@ def transcribe(path):
 
 def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=None):
     with Session.begin() as s:
-        m = s.scalar(select(Meeting).where(Meeting.status == "queued").order_by(Meeting.created_at).with_for_update(skip_locked=True).limit(1))
+        m = s.scalar(select(Meeting).where(Meeting.status == "queued").order_by(Meeting.created_at, Meeting.id).with_for_update(skip_locked=True).limit(1))
         if m is None:
             return False
         m.status, m.error_code = "processing", None

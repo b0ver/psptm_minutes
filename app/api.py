@@ -270,6 +270,10 @@ def request_analysis(meeting_id: str, body: dict):
 
 async def telemost_request(method, path, body=None):
     import httpx
+    from app import recorder_pool
+    if recorder_pool.size() == 4:
+        async with httpx.AsyncClient(timeout=3, trust_env=False, follow_redirects=False) as client:
+            return await recorder_pool.dispatch(client, method, path, body)
     async with httpx.AsyncClient(base_url='http://telemost-agent:8090', timeout=10, trust_env=False, follow_redirects=False) as client:
         try:
             response = await client.request(method, path, json=body)

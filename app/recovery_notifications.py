@@ -12,8 +12,9 @@ def queue_recovery_notice(s, event):
     resource = s.get(TelegramResource, ('session', sid))
     owner = resource.user_id if resource else None
     if owner is None:
-        from app.db import CalendarOccurrence
         from sqlalchemy import select
+
+        from app.db import CalendarOccurrence
         subscriptions = set(s.scalars(select(CalendarOccurrence.subscription_id).where(CalendarOccurrence.session_id == sid)))
         mappings = configured_calendar_owners()
         owners = {mappings[sub] for sub in subscriptions if sub in mappings}
@@ -38,7 +39,8 @@ def queue_recovery_notice(s, event):
 
 
 def configured_calendar_owners():
-    import json, os
+    import json
+    import os
     try:
         value=json.loads(os.getenv('MINUTES_CALENDAR_RECOVERY_OWNERS_JSON','{}'))
         if not isinstance(value,dict):return {}
@@ -50,16 +52,27 @@ def configured_calendar_owners():
 
 def watch_recovery_notifications(client):
     watch_calendar_misses()
-    from app.db import Session
-    import httpx, os, time
+    import os
     from pathlib import Path
-    from app.recovery_signing import sign
+
     users=sorted(v.strip() for v in os.getenv('MINUTES_RECOVERY_CONTROL_ALLOWED_USERS','').split(',') if v.strip())
     try:key=Path(os.environ['MINUTES_RECOVERY_CONTROL_KEY_FILE']).read_bytes()
     except (KeyError,OSError):return
     actor=os.getenv('MINUTES_RECOVERY_CONTROL_ACTOR','')
     if len(key)<32 or actor not in users:return
-    endpoint='http://telemost-agent:8090/control/events'
+    from app.recorder_pool import size, url
+    for slot in range(1,size()+1):
+        _poll_slot(client, key, actor, url(slot)+'/control/events',slot)
+
+
+def _poll_slot(client,key,actor,endpoint,slot):
+    import time
+
+    import httpx
+
+    from app.db import Session
+    from app.recorder_pool import slot_for
+    from app.recovery_signing import sign
     # Events survive even when their session leaves the recent-30 listing.
     # No ack deletes them; durable Telegram event_key provides deduplication.
     cursor=''
@@ -76,17 +89,20 @@ def watch_recovery_notifications(client):
         except (httpx.RequestError,ValueError):return
         for event in page['items']:
             with Session.begin() as s:
-                queue_recovery_notice(s,event)
+                if isinstance(event,dict) and isinstance(event.get('session_id'),str) and slot_for(s,event['session_id'])==slot:
+                    queue_recovery_notice(s,event)
         next_cursor=page.get('next_cursor')
         if not isinstance(next_cursor,str) or not next_cursor:return
         cursor=next_cursor
 
 
 def watch_calendar_misses():
-    from datetime import datetime
     import os
+    from datetime import datetime
+
     from sqlalchemy import select
-    from app.db import Session,CalendarOccurrence
+
+    from app.db import CalendarOccurrence, Session
     from app.telegram_ui import emit
     try:
         cutoff=datetime.fromisoformat(os.environ['MINUTES_RECOVERY_NOTICES_SINCE'])

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone, date
 from uuid import uuid4
 
-from sqlalchemy import create_engine, String, Text, DateTime, Date, Integer, Boolean, JSON, ForeignKey, UniqueConstraint
+from sqlalchemy import create_engine, Index, CheckConstraint, String, Text, DateTime, Date, Integer, Boolean, JSON, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from app.settings import database_url
@@ -30,6 +30,22 @@ class Meeting(Base):
     transcript: Mapped[list | None] = mapped_column(JSON)
     minutes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class RecorderRoute(Base):
+    __tablename__ = "recorder_routes"
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    slot: Mapped[int] = mapped_column(Integer)
+    active: Mapped[bool] = mapped_column(Boolean)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    room: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("slot BETWEEN 1 AND 4", name="recorder_slot_range"),
+        Index("one_active_slot", slot, unique=True, postgresql_where=active),
+        Index("one_active_room", room, unique=True, postgresql_where=active),
+    )
 
 
 class RecordingImport(Base):
