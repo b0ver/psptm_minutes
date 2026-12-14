@@ -228,3 +228,30 @@ def test_private_notice_survives_restart_no_auto_start_or_disclosure():
         with pytest.raises(ValueError):
             click(s, watch)
         assert s.scalar(select(TelegramCommand)) is None
+
+
+def test_pool_shows_count_only_and_wakes_on_any_release(db, monkeypatch):
+    from app.db import RecorderRoute
+    monkeypatch.setenv('MINUTES_RECORDERS','4')
+    routes=[]
+    for slot in range(1,5):
+        row=RecorderRoute(session_id=str(uuid4()),slot=slot,active=True,room=str(slot),fingerprint='fixture')
+        db.add(row)
+        routes.append(row)
+    db.flush()
+    view=live.home(db,'101')
+    assert '4 из 4' in str(view)
+    assert all(r.session_id not in str(view) for r in routes)
+    watch=data(click(db,'v2:liveconnect'),'v2:livewatch:')
+    click(db,watch)
+    live.check_notifications(db)
+    assert not db.scalar(select(TelegramEvent).where(TelegramEvent.status=='pending'))
+    routes[2].active=False
+    db.flush()
+    live.check_notifications(db)
+    db.flush()
+    assert '3 из 4' in str(live.home(db,'101'))
+    assert 'livewatch' not in str(click(db,'v2:liveconnect'))
+    notices=list(db.scalars(select(TelegramEvent).where(TelegramEvent.status=='pending')))
+    assert len(notices)==1 and notices[0].user_id=='101'
+    assert not db.scalar(select(TelegramCommand))

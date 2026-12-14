@@ -102,7 +102,10 @@ async def lookup(client, row):
     response = await call(client, row.slot, "GET", "/sessions/" + row.session_id)
     if response.status_code != 200:
         return error(503)
-    state = response.json()
+    try:
+        state = response.json()
+    except ValueError:
+        return error(503)
     if not isinstance(state, dict) or state.get("id") != row.session_id:
         return error(503)
     observe(row.slot, state)
@@ -111,6 +114,8 @@ async def lookup(client, row):
 
 async def start(client, body):
     body = dict(body or {})
+    if body.get("recording_authorized") is not True:
+        return error(422, "Подтвердите разрешение на запись")
     try:
         sid = (
             str(UUID(body["command_key"])) if body.get("command_key") is not None else str(uuid4())
@@ -128,8 +133,18 @@ async def start(client, body):
 
     async def probe(i):
         response = await call(client, i, "GET", "/capacity")
-        if response.status_code == 200 and response.json() == {"slot": i, "idle": True}:
-            return i
+        if response.status_code == 200:
+            try:
+                status = response.json()
+            except ValueError:
+                return None
+            if (
+                isinstance(status, dict)
+                and type(status.get("slot")) is int
+                and status["slot"] == i
+                and status.get("idle") is True
+            ):
+                return i
         return None
 
     available = set(await asyncio.gather(*(probe(i) for i in range(1, size() + 1)))) - {None}
@@ -161,6 +176,13 @@ async def start(client, body):
 
 
 async def dispatch(client, method, path, body=None):
+    try:
+        return await _dispatch(client, method, path, body)
+    except (ValueError, TypeError, KeyError):
+        return error(503)
+
+
+async def _dispatch(client, method, path, body=None):
     if path == "/sessions":
         if method == "POST":
             return await start(client, body)
@@ -169,6 +191,8 @@ async def dispatch(client, method, path, body=None):
         )
         states = []
         seen = set()
+        with Session() as s:
+            active = {r.session_id: r.slot for r in occupied(s)}
         for i, response in enumerate(replies, 1):
             if response.status_code != 200:
                 continue
@@ -177,11 +201,10 @@ async def dispatch(client, method, path, body=None):
                 if sid in seen:
                     return error(503)
                 seen.add(sid)
-                if state["status"] in TERMINAL:
-                    with Session() as s:
-                        row = s.get(RecorderRoute, sid)
-                        if row and row.active:
-                            observe(i, state)
+                if sid in active:
+                    if active[sid] != i:
+                        return error(503)
+                    observe(i, state)
                 states.append(state)
         if all(r.status_code != 200 for r in replies):
             return error(503)

@@ -170,3 +170,85 @@ def test_four_imports_one_worker(agents, client):
         assert len(list(s.scalars(select(RecordingImport)))) == 4
         assert list(s.scalars(select(Meeting.status))) == ["ready"] * 4
         assert len(list(s.scalars(select(RecorderRoute)))) == 5
+
+
+def test_import_mismatch_and_explicit_recovery(agents, client):
+    body = command(1)
+    sid = body["command_key"]
+    client.post(URL, json=body)
+    agents[1][sid].update(status="uploaded", meeting_id="other")
+    with Session.begin() as s:
+        m = Meeting(title="fixture", recording="test.wav")
+        s.add(m)
+        s.flush()
+        mid = m.id
+        s.add(
+            RecordingImport(
+                session_id=sid,
+                meeting_id=mid,
+                recording_sha256="0" * 64,
+                request_sha256="1" * 64,
+                complete=True,
+            )
+        )
+    client.get(URL + "/" + sid)
+    assert client.post(URL, json=command(1)).status_code == 409
+    agents[1][sid]["meeting_id"] = mid
+    client.get(URL + "/" + sid)
+    assert client.post(URL, json=command(1)).status_code == 202
+
+
+def test_disabled_and_invalid_config(monkeypatch):
+    monkeypatch.delenv("MINUTES_RECORDERS", raising=False)
+    assert pool.size() == 1
+    monkeypatch.setenv("MINUTES_RECORDERS", "5")
+    with pytest.raises(ValueError):
+        pool.size()
+
+
+def test_additive_schema_in_isolated_namespace():
+    from pathlib import Path
+    from sqlalchemy import inspect
+
+    ddl = Path("/app/scripts/ops/migrations/four_recorders.sql").read_text()
+    with engine.connect() as conn:
+        with conn.begin():
+            conn.exec_driver_sql("CREATE SCHEMA pool_migration_test")
+            conn.exec_driver_sql("SET LOCAL search_path TO pool_migration_test")
+            for sql in ddl.split("BEGIN;", 1)[1].split("COMMIT;")[0].split(";"):
+                if sql.strip():
+                    conn.exec_driver_sql(sql)
+            inspector = inspect(conn)
+            columns = inspector.get_columns("recorder_routes", schema="pool_migration_test")
+            assert {c["name"] for c in columns} == set(RecorderRoute.__table__.columns.keys())
+            indexes = inspector.get_indexes("recorder_routes", schema="pool_migration_test")
+            assert {i["name"] for i in indexes if i["unique"]} == {
+                "one_active_slot",
+                "one_active_room",
+            }
+            conn.rollback()
+        assert not inspect(conn).has_schema("pool_migration_test")
+
+
+def test_unapproved_command_never_reserves(agents, client):
+    assert client.post(URL, json=dict(command(1), recording_authorized=False)).status_code == 422
+    with Session() as s:
+        assert not pool.occupied(s)
+
+
+def test_lost_start_ack_reconciles_without_resending(monkeypatch, agents, client):
+    body = command(1)
+    original = pool.call
+    posts = []
+
+    async def lose_reply(c, slot, method, path, body=None):
+        response = await original(c, slot, method, path, body)
+        if method == "POST" and path == "/sessions":
+            posts.append(slot)
+            return pool.error(503)
+        return response
+
+    monkeypatch.setattr(pool, "call", lose_reply)
+    assert client.post(URL, json=body).status_code == 503
+    assert client.post(URL, json=body).json()["id"] == body["command_key"]
+    assert posts == [1]

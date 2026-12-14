@@ -433,7 +433,7 @@ def test_pool_detects_fourth_busy_recorder(monkeypatch):
     def probe(argv):
         if argv[2]==cw.API:
             return json.dumps(dict(meetings=0,meeting_analysis=0,meeting_reports=0,
-                                   queued_meetings=0,queued_analysis=0))
+                                   queued_meetings=0,queued_analysis=0,reservations=0))
         if argv[2]==cw.LAB:
             return '{"queued":0,"running":0,"unknown":0}'
         seen.append(argv[2])

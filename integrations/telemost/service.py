@@ -115,11 +115,14 @@ async def lifespan(app):
         try:
             state = json.loads(path.read_text())
             sid = str(__import__('uuid').UUID(state['id']))
+            if path.is_symlink() or path.parent.is_symlink() or path.parent.name!=sid:
+                raise ValueError('invalid_session_directory')
+            Status(state['status'])
             sessions[sid] = state
             if state['status'] not in TERMINAL:
                 persist(sid, recovery_pending=True)
                 tasks[sid] = asyncio.create_task(startup_recovery(sid))
-        except (ValueError, KeyError, OSError):
+        except (ValueError, KeyError, OSError, TypeError, AttributeError):
             app.state.inventory_readable = False
             continue
     yield

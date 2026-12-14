@@ -40,7 +40,7 @@ INSPECT = ('{"id":{{json .Id}},"image":{{json .Image}},"labels":{{json .Config.L
 # Read-only, bounded statements. Unrunnable historical analysis rows are counted
 # separately; they must not be mistaken for work the consumer could claim.
 QUEUE_PROBE = '''
-import json
+import json, os
 from sqlalchemy import text
 from app.db import engine
 with engine.connect() as c:
@@ -54,6 +54,8 @@ with engine.connect() as c:
         AND m.status IN ('ready','failed')
         AND CASE WHEN json_typeof(m.transcript)='array'
                  THEN json_array_length(m.transcript)>0 ELSE false END"""))
+    if os.environ.get('MINUTES_RECORDERS','1')=='4':
+        counts['reservations']=c.scalar(text('SELECT count(*) FROM recorder_routes WHERE active'))
 print(json.dumps(counts))
 '''
 # Self-contained because the immutable watchdog is copied without the deploy tools.
@@ -110,7 +112,7 @@ except Exception:
 print(json.dumps({'blocked': blocked}))
 '''
 LAB_QUEUE_PROBE = '''
-import json
+import json, os
 import sqlite3
 from app.config import DB_PATH
 with sqlite3.connect(DB_PATH.resolve().as_uri() + '?mode=ro', uri=True, timeout=2) as db:
@@ -265,7 +267,10 @@ def production_idle():
     lab_counts = json.loads(command(['docker', 'exec', LAB, 'python', '-B', '-c', LAB_QUEUE_PROBE]))
     if set(lab_counts) != {'queued', 'running', 'unknown'}:
         raise Refused('lab_probe_unavailable')
-    if set(counts) != {'meetings', 'meeting_analysis', 'meeting_reports', 'queued_meetings', 'queued_analysis'}:
+    keys={'meetings', 'meeting_analysis', 'meeting_reports', 'queued_meetings', 'queued_analysis'}
+    if expected=='4':
+        keys.add('reservations')
+    if set(counts) != keys:
         raise Refused('production_probe_unavailable')
     values = list(counts.values()) + blocked + list(lab_counts.values())
     if any(type(value) is not int or value < 0 for value in values):
