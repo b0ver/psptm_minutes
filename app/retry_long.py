@@ -124,5 +124,5 @@ if __name__ == "__main__":
         print("queued" if apply else "eligible", count)
     except Refused as exc:
         sys.exit(str(exc))
-    except Exception:
+    except Exception:  # noqa: BLE001 - prevent payload and SQL details in operator logs
         sys.exit("unconfirmed_check_state_before_retry")
