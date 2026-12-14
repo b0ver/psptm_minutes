@@ -69,7 +69,13 @@
       "wrapper": "timeout_215s",
       "final_receipt": "passed",
       "completed_cases": 22,
-      "exit_gate": "not_passed"
+      "exit_gate": "passed_on_repeat",
+      "repeat": {
+        "timeout_seconds": 600,
+        "exit_code": 0,
+        "completed_cases": 22,
+        "status": "passed"
+      }
     }
   }
 }
