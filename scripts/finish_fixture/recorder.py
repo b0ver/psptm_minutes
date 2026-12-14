@@ -32,7 +32,7 @@ async def launch(chromium,folder):
     if mode not in MODES:raise ValueError('fixture_mode_required')
     context=await launch_original(chromium,folder)
     context.on('close',lambda:closed.add(Path(folder).name))
-    body=HTML.replace('aria-label="Участники">Участники 2','id="participants" aria-label="Участники">Участники 1')
+    body=HTML.replace('aria-label="Участники">Участники 2','id="participants" aria-label="Участники">Участники 2')
     if mode=='partial':
         body=body.replace('if(!window.__probeSkipLaterDownloads || window.starts===1)a.click();','/* fixture: native export unavailable */')
     async def route(request):
@@ -41,6 +41,7 @@ async def launch(chromium,folder):
         await request.fulfill(status=200,content_type='text/html; charset=utf-8',body=document)
     await context.route('**/*',route)
     await context.add_init_script(f'''(() => {{
+      Object.defineProperty(navigator,'onLine',{{value:true,configurable:true}});
       const real=performance.now.bind(performance);
       performance.now=()=>real()*{RATE};
       window.__agentCheckpointTimeslice=250;
@@ -50,7 +51,8 @@ async def launch(chromium,folder):
         if(started===null)started=Date.now();
         const elapsed=Date.now()-started;
         const count=document.querySelector('#participants'),leave=document.querySelector('#leave');
-        if(count && {mode!r}==='return')count.textContent=elapsed>=8000 && elapsed<9000?'Участники 2':'Участники 1';
+        if(count)count.textContent=elapsed<2000?'Участники 2':'Участники 1';
+        if(count && elapsed>=2000 && {mode!r}==='return')count.textContent=elapsed>=8000 && elapsed<9000?'Участники 2':'Участники 1';
         if(count && {mode!r}==='unknown')count.textContent=elapsed>=8000 && elapsed<9000?'Участники …':'Участники 1';
         if(leave && {mode!r}==='outage' && elapsed>=8000)leave.hidden=true;
         window.__agentSampleOccupancy?.();

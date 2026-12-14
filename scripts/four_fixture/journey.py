@@ -81,8 +81,43 @@ with (
         r["camera_off"] and r["recording_started_at"] and r["chunks"] > initial[r["id"]]
         for r in after
     )
-    stops = list(threads.map(lambda sid: client.post(f"{path}/{sid}/stop").status_code, ids))
-    assert stops == [202] * 4
+    remaining = ids
+    if os.getenv("FOUR_DEPARTURE") == "1":
+        with Session() as s:
+            slots = {r.slot: r.session_id for r in s.scalars(select(RecorderRoute))}
+        remaining = ids - {slots[1]}
+        deadline = time.monotonic() + 155
+        returned = False
+        while True:
+            states = {r["id"]: r for r in client.get(path).raise_for_status().json()}
+            assert set(states) == ids
+            first, second, third, fourth = [states[slots[i]] for i in range(1, 5)]
+            assert all(states[sid]["status"] == "recording" for sid in remaining)
+            assert all(r["auto_leave_enabled"] for r in states.values())
+            assert not third["seen_other"] and third["alone_seconds"] == 0
+            if (
+                time.time() - second["recording_started_at"] > 80
+                and second["occupancy"] == "occupied"
+            ):
+                returned = True
+            if first["status"] == "uploaded":
+                assert first["end_reason"] == "known_empty_120s" and first["alone_seconds"] >= 120
+                assert returned and 0 < second["alone_seconds"] < 80
+                assert fourth["occupancy"] == "unknown" and fourth["alone_seconds"] == 0
+                print(
+                    "auto_left",
+                    first["alone_seconds"],
+                    "return_reset",
+                    second["alone_seconds"],
+                    "waiting_and_unknown_stay",
+                )
+                break
+            assert time.monotonic() < deadline, [
+                (r["status"], r["occupancy"], r["alone_seconds"]) for r in states.values()
+            ]
+            time.sleep(2)
+    stops = list(threads.map(lambda sid: client.post(f"{path}/{sid}/stop").status_code, remaining))
+    assert stops == [202] * len(remaining)
     rows = wait(client, "uploaded")
     print("uploaded", len(rows))
     assert all(

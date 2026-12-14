@@ -54,3 +54,38 @@ def test_service_auto_leave_requires_explicit_opt_in(monkeypatch,setting):
     if setting is None:monkeypatch.delenv('MINUTES_KNOWN_EMPTY_ENABLED',raising=False)
     else:monkeypatch.setenv('MINUTES_KNOWN_EMPTY_ENABLED',setting)
     assert known_empty_enabled() is (setting=='1')
+
+
+def test_calendar_early_arrival_never_counts_as_departure():
+    from integrations.telemost.known_empty import Departure
+    rule=Departure(KnownEmpty(),True)
+    for at in range(500):
+        assert not rule.observe(sample(at),at)
+    assert not rule.seen_other and rule.seconds==0
+    assert not rule.observe(sample(0,'occupied'),500)
+    for at in range(501,621):
+        assert not rule.observe(sample(at-501),at)
+    assert rule.observe(sample(120),621)
+    assert rule.snapshot()['auto_leave_due']
+
+
+def test_shadow_mode_observes_without_leaving():
+    from integrations.telemost.known_empty import Departure
+    rule=Departure(KnownEmpty(),False)
+    rule.observe(sample(0,'occupied'),0)
+    for at in range(1,124):
+        assert not rule.observe(sample(at-1),at)
+    assert rule.due and not rule.enabled
+
+
+@pytest.mark.parametrize('interruption',[None,{},sample(0,'occupied'),sample(0,'unknown'),sample(0)])
+def test_departure_requires_new_continuous_interval(interruption):
+    from integrations.telemost.known_empty import Departure
+    rule=Departure(KnownEmpty(),True)
+    rule.observe(sample(0,'occupied'),0)
+    for at in range(1,121):
+        assert not rule.observe(sample(at-1),at)
+    assert not rule.observe(interruption,121)
+    for at in range(122,242):
+        assert not rule.observe(sample(at-122),at)
+    assert rule.observe(sample(120),242)

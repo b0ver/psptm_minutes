@@ -26,6 +26,35 @@ async def fixture(browser, folder):
         '<input type="text"><button aria-label="Включить камеру">Камера выключена</button>',
     )
 
+    if service.known_empty_enabled():
+        # Docker has no external interfaces. Model connectivity in the DOM only.
+        await context.add_init_script(
+            "Object.defineProperty(navigator,'onLine',{value:true,configurable:true})"
+        )
+        # Slot 1 empties, 2 has a brief return, 3 never admits anyone else,
+        # 4 loses its count. No accelerated clocks.
+        html = html.replace(
+            'aria-label="Участники">Участники 2',
+            'id="count" aria-label="Участники">Участники ' + ("1" if slot == 3 else "2"),
+        )
+        html = html.replace(
+            "window.starts=0;",
+            f"""
+        window.starts=0;
+        const testSlot={slot};
+        let sinceStart;
+        setInterval(()=>{{
+          if(!window.starts)return;
+          sinceStart ??= performance.now();
+          const age=performance.now()-sinceStart;
+          const count=document.querySelector('#count');
+          if(age<12000 || testSlot===3)return;
+          const next=testSlot===4?'…':testSlot===2 && age>85000 && age<97000?'2':'1';
+          if(count.textContent!=='Участники '+next)count.textContent='Участники '+next;
+        }},100);
+        """,
+        )
+
     async def route(req):
         body = (
             html

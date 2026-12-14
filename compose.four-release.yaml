@@ -1,0 +1,28 @@
+# Apply last, after the reviewed Recap and four-recorder overlays.
+# Render and verify before use. This file does not perform a deployment.
+x-runtime: &runtime
+  image: ${RELEASE_RUNTIME:?Runtime digest required}
+  build: !reset null
+  pull_policy: never
+x-recorder: &recorder
+  image: ${RELEASE_TELEMOST:?Recorder digest required}
+  build: !reset null
+  pull_policy: never
+services:
+  init: *runtime
+  api: *runtime
+  telegram: *runtime
+  calendar-scheduler: *runtime
+  analysis-worker: *runtime
+  ollama-check: *runtime
+  recap-ingress: *runtime
+  recap-gateway: *runtime
+  worker:
+    image: ${RELEASE_GPU:?GPU digest required}
+    build: !reset null
+    pull_policy: never
+    scale: 1
+  telemost-agent: *recorder
+  telemost-agent-2: *recorder
+  telemost-agent-3: *recorder
+  telemost-agent-4: *recorder

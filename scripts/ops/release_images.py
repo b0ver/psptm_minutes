@@ -100,6 +100,45 @@ def verify_compose(config, refs):
             raise Refused('release_compose_mismatch')
 
 
+def verify_four(config, refs):
+    # The single-recorder deployment path must still reject this topology.
+    services = config['services']
+    slots = ['telemost-agent'] + [f'telemost-agent-{i}' for i in range(2, 5)]
+    roles = {**SERVICES, 'recap-ingress': 'runtime', 'recap-gateway': 'runtime',
+             **dict.fromkeys(slots, 'telemost')}
+    if set(services) != set(roles) | {'db'}:
+        raise Refused('release_services_mismatch')
+    for name, role in roles.items():
+        service = services[name]
+        if (service.get('image') != refs[role] or service.get('build') is not None
+                or service.get('pull_policy') != 'never'
+                or service.get('scale', 1) != 1
+                or service.get('deploy', {}).get('replicas', 1) != 1):
+            raise Refused('release_compose_mismatch')
+    for name in ['api', 'telegram', 'calendar-scheduler', *slots]:
+        if services[name].get('labels', {}).get('org.psptm.recorders') != '4':
+            raise Refused('release_pool_label')
+        if name not in slots and services[name]['environment'].get('MINUTES_RECORDERS') != '4':
+            raise Refused('release_pool_size')
+    volumes = set()
+    modes = set()
+    for i, name in enumerate(slots, start=1):
+        service = services[name]
+        env = service['environment']
+        modes.add(env.get('MINUTES_KNOWN_EMPTY_ENABLED'))
+        if (env.get('MINUTES_SLOT') != str(i) or env.get('MINUTES_OCCUPANCY_OBSERVE') != '1'
+                or env.get('AGENT_DATA_DIR') != '/data/telemost'
+                or env.get('MINUTES_API_URL') != 'http://api:8080' or service.get('ports')):
+            raise Refused('release_recorder_config')
+        mounts = [v for v in service['volumes'] if v['target'] == '/data']
+        if (len(mounts) != 1 or mounts[0]['type'] != 'volume' or mounts[0].get('read_only')
+                or mounts[0]['source'] != ('recordings' if i == 1 else f'recorder{i}')):
+            raise Refused('release_recorder_mount')
+        volumes.add(config['volumes'][mounts[0]['source']]['name'])
+    if len(volumes) != 4 or modes not in ({'0'}, {'1'}):
+        raise Refused('release_recorder_isolation')
+
+
 def main(mode):
     revision = os.environ['GITHUB_SHA']
     names = packages(os.environ['GITHUB_REPOSITORY'].lower(), revision)
@@ -121,6 +160,8 @@ def main(mode):
         sys.stdout.write(body)
     elif mode == 'compose':
         verify_compose(json.load(sys.stdin), refs)
+    elif mode == 'four-compose':
+        verify_four(json.load(sys.stdin), refs)
     elif mode == 'pulled':
         verify_pulled(refs, revision)
     else:

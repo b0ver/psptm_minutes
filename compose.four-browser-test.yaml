@@ -19,6 +19,8 @@ x-agent: &agent
   volumes:
     - ./scripts/four_fixture:/fixture:ro
     - ./integrations/telemost/service.py:/agent/service.py:ro
+    - ./integrations/telemost/known_empty.py:/agent/known_empty.py:ro
+    - ./integrations/telemost/known_empty.js:/agent/known_empty.js:ro
   tmpfs: ["/tmp:size=384m,mode=1777","/data:size=256m,uid=10001,gid=10001,mode=0700","/home/recorder:size=64m,uid=10001,gid=10001,mode=0700"]
   depends_on:
     api: {condition: service_healthy}
@@ -46,6 +48,7 @@ services:
     image: sha256:7e201d8902bc7655ce9d66a822964c36a33288946804fd8eb64b7ac16f47ff35
     environment:
       MINUTES_RECORDERS: "4"
+      FOUR_DEPARTURE: ${FOUR_DEPARTURE:-0}
       DB_HOST: 127.0.0.1
       DB_PASSWORD_FILE: /run/test-db
       DATA_DIR: /tmp/fixture
@@ -68,13 +71,13 @@ services:
       retries: 12
   slot1:
     <<: *agent
-    environment: {MINUTES_SLOT: "1", MINUTES_API_URL: "http://127.0.0.1:8080"}
+    environment: {MINUTES_KNOWN_EMPTY_ENABLED: "${FOUR_DEPARTURE:-0}", MINUTES_SLOT: "1", MINUTES_API_URL: "http://127.0.0.1:8080"}
   slot2:
     <<: *agent
-    environment: {MINUTES_SLOT: "2", MINUTES_API_URL: "http://127.0.0.1:8080"}
+    environment: {MINUTES_KNOWN_EMPTY_ENABLED: "${FOUR_DEPARTURE:-0}", MINUTES_SLOT: "2", MINUTES_API_URL: "http://127.0.0.1:8080"}
   slot3:
     <<: *agent
-    environment: {MINUTES_SLOT: "3", MINUTES_API_URL: "http://127.0.0.1:8080"}
+    environment: {MINUTES_KNOWN_EMPTY_ENABLED: "${FOUR_DEPARTURE:-0}", MINUTES_SLOT: "3", MINUTES_API_URL: "http://127.0.0.1:8080"}
   slot4:
     <<: *agent
-    environment: {MINUTES_SLOT: "4", MINUTES_API_URL: "http://127.0.0.1:8080"}
+    environment: {MINUTES_KNOWN_EMPTY_ENABLED: "${FOUR_DEPARTURE:-0}", MINUTES_SLOT: "4", MINUTES_API_URL: "http://127.0.0.1:8080"}

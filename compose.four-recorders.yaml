@@ -3,6 +3,9 @@
 x-pool: &pool
   environment: {MINUTES_RECORDERS: "4"}
   labels: {org.psptm.recorders: "4"}
+x-departure: &departure
+  MINUTES_OCCUPANCY_OBSERVE: "1"
+  MINUTES_KNOWN_EMPTY_ENABLED: ${MINUTES_KNOWN_EMPTY_ENABLED:-0}
 x-recorder: &recorder
   extends: {file: compose.telemost.yaml, service: telemost-agent}
   labels: {org.psptm.recorders: "4"}
@@ -11,19 +14,19 @@ services:
   telegram: *pool
   calendar-scheduler: *pool
   telemost-agent:
-    environment: {MINUTES_SLOT: "1"}
+    environment: {<<: *departure, MINUTES_SLOT: "1"}
     labels: {org.psptm.recorders: "4"}
   telemost-agent-2:
     <<: *recorder
-    environment: {MINUTES_SLOT: "2"}
+    environment: {<<: *departure, MINUTES_SLOT: "2"}
     volumes: [recorder2:/data]
   telemost-agent-3:
     <<: *recorder
-    environment: {MINUTES_SLOT: "3"}
+    environment: {<<: *departure, MINUTES_SLOT: "3"}
     volumes: [recorder3:/data]
   telemost-agent-4:
     <<: *recorder
-    environment: {MINUTES_SLOT: "4"}
+    environment: {<<: *departure, MINUTES_SLOT: "4"}
     volumes: [recorder4:/data]
 volumes:
   recorder2:

@@ -8,10 +8,10 @@ import shutil
 import time
 try:
     from .stale_capture_watchdog import StaleCaptureWatchdog
-    from .known_empty import KnownEmpty
+    from .known_empty import KnownEmpty, Departure
 except ImportError:
     from stale_capture_watchdog import StaleCaptureWatchdog
-    from known_empty import KnownEmpty
+    from known_empty import KnownEmpty, Departure
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -101,7 +101,7 @@ def persist(sid, **updates):
 
 def public(sid):
     s = sessions[sid]
-    return {k: s.get(k) for k in ['id', 'title','title_source','camera_off', 'status', 'error_code', 'created_at', 'updated_at', 'recording_started_at', 'duration_minutes', 'meeting_id', 'bytes', 'has_preview', 'end_reason', 'recording_complete', 'chunks', 'checkpoint_bytes', 'last_checkpoint_at', 'capture_health', 'recovered_audio_seconds', 'retryable', 'native_rotations', 'capture_discontinuities', 'recording_issue', 'chat_control_available', 'native_export_warning', 'native_files_expected', 'native_files_saved', 'rotation_error_code', 'rotation_elapsed_seconds', 'recovery_pending', 'recovery_event', 'import_http_status']}
+    return {k: s.get(k) for k in ['id', 'title','title_source','camera_off', 'status', 'error_code', 'created_at', 'updated_at', 'recording_started_at', 'duration_minutes', 'meeting_id', 'bytes', 'has_preview', 'end_reason', 'recording_complete', 'chunks', 'checkpoint_bytes', 'last_checkpoint_at', 'capture_health', 'recovered_audio_seconds', 'retryable', 'native_rotations', 'capture_discontinuities', 'recording_issue', 'chat_control_available', 'native_export_warning', 'native_files_expected', 'native_files_saved', 'rotation_error_code', 'rotation_elapsed_seconds', 'recovery_pending', 'recovery_event', 'import_http_status', 'auto_leave_enabled','occupancy','seen_other','alone_seconds','auto_leave_due']}
 
 
 @asynccontextmanager
@@ -486,8 +486,8 @@ async def run(sid):
     browser, page, driver, promo_task = None, None, None, None
     phase = 'browser'
     capture_watchdog = StaleCaptureWatchdog(time.monotonic())
-    known_empty = KnownEmpty()
-    auto_leave_enabled = known_empty_enabled()
+    departure = Departure(KnownEmpty(), known_empty_enabled())
+    monitor = departure.enabled or os.getenv('MINUTES_OCCUPANCY_OBSERVE') == '1'
     capture_watchdogs[sid] = capture_watchdog
     try:
         driver = await async_playwright().start()
@@ -520,7 +520,7 @@ async def run(sid):
         await context.add_init_script(path=str(Path(__file__).with_name('checkpoint.js')))
         await context.add_init_script(path=str(Path(__file__).with_name('meeting_observer.js')))
         await context.add_init_script(path=str(Path(__file__).with_name('lifecycle.js')))
-        if auto_leave_enabled:
+        if monitor:
             await context.add_init_script(path=str(Path(__file__).with_name('known_empty.js')))
         # Only synthetic devices exist in the container; host devices are not mounted.
         await context.grant_permissions(['microphone', 'camera'])
@@ -686,7 +686,7 @@ async def run(sid):
         persist(sid, status='recording', recording_started_at=started)
         native_started, rotations, discontinuities = started, 0, 0
         rotation_attempted = False
-        persist(sid, native_rotations=0, capture_discontinuities=0,
+        persist(sid, native_rotations=0, capture_discontinuities=0, **departure.snapshot(),
                 recording_issue=recording_issue, recording_complete=not bool(recording_issue))
         await capture_preview(page, sid)
         phase = 'recording'
@@ -722,16 +722,18 @@ async def run(sid):
                     # A missing toolbar can be a reconnect or a new frame. It is not
                     # a reason to disconnect our guest or infer the end of a call.
                     if not await leave.is_visible():
-                        known_empty.reset()
+                        departure.reset()
                         current = next((child for child in page.frames if '/private-join/' in child.url), None)
                         if current:
                             frame = current
                             leave = frame.get_by_role('button', name=CONTROLS['leave'], exact=True)
-                        persist(sid, capture_health='ui_unavailable')
+                        persist(sid, capture_health='ui_unavailable', **departure.snapshot())
                         continue
-                    if auto_leave_enabled:
+                    if monitor:
                         occupancy = await frame.evaluate('() => window.__agentArmOccupancy?.() || {}')
-                        if known_empty.observe(occupancy, time.monotonic()):
+                        should_leave = departure.observe(occupancy, time.monotonic())
+                        persist(sid, **departure.snapshot())
+                        if should_leave and not stop.is_set() and not state.get('observed_end_reason'):
                             end_reason = 'known_empty_120s'
                             break
                     capture_watchdog.ui_seen(time.monotonic())
@@ -805,8 +807,8 @@ async def run(sid):
                             persist(sid, native_rotations=rotations, capture_health='healthy')
             except Exception:
                 # Temporary UI/metadata errors must not close a live browser.
-                known_empty.reset()
-                persist(sid, capture_health='ui_unavailable')
+                departure.reset()
+                persist(sid, capture_health='ui_unavailable', **departure.snapshot())
         phase = 'finalization'
         try:
             observed=await frame.evaluate('()=>{window.__agentStopMeetingObserver?.();return window.__agentMeetingObserver || {}}')
