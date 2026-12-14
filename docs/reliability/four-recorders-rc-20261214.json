@@ -76,6 +76,17 @@
     "semantic_acceptance": "not_run",
     "staging_stopped": true
   },
+  "voice_repeat": {
+    "new_imports": 2,
+    "attempts": [1, 1],
+    "duration_seconds": [191.1, 191.22],
+    "detected_speech_seconds": [47.33, 0],
+    "sequential_gpu_stt_seconds": [11.4, 1.7],
+    "transcript_segments": [8, 0],
+    "ready_reports": [5, 0],
+    "second_error": "empty_transcript",
+    "two_speakers_in_separate_rooms_verified": false
+  },
   "pending": [
     "live_removal_and_release_with_neighbor_recording",
     "independent_speech_markers_in_both_rooms",
