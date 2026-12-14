@@ -65,7 +65,15 @@
     "complete_receipts": 2,
     "idle_slots_at_end": 4,
     "stop_method": "individual_api_stop",
-    "stt_attempts": 0,
+    "stt_attempts": [1, 1],
+    "sequential_gpu_stt_seconds": [2.3, 1.8],
+    "decoded_seconds": [186.0, 201.48],
+    "checkpoint_parts_verified": [19, 21],
+    "speech_seconds_detected": [0, 0],
+    "stt_errors": ["empty_transcript", "empty_transcript"],
+    "report_rows_failed": 10,
+    "nonempty_reports": 0,
+    "semantic_acceptance": "not_run",
     "staging_stopped": true
   },
   "pending": [
