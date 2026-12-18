@@ -281,3 +281,29 @@ def test_plain_brief_bounds_and_ranking_without_other_signals():
         'retro','standup','lecture_notes','protocol']
     with pytest.raises(ValueError):
         brief('  ')
+
+
+def test_posted_card_gets_one_final_edit_even_after_rate_limit():
+    sid = start()
+    with Session.begin() as s:
+        meeting(s, sid=sid)
+        card = s.get(TelegramCard, sid)
+        card.message_id = 567
+        card.fingerprint = "stale"
+    ui.watch_cards(None)
+    bot = Bot()
+    bot.failure = DeliveryError("rate_limited", 30)
+    assert dispatch_interface(bot)
+    bot.failure = None
+    bot.deliver()
+    with Session.begin() as s:
+        event = s.scalars(select(TelegramEvent).where(
+            TelegramEvent.card_id == sid, TelegramEvent.status == "pending")).one()
+        event.next_attempt = now() - timedelta(seconds=1)
+    bot.deliver()
+    ui.watch_cards(None)
+    bot.deliver()
+    edits = [p for method, p in bot.sent if method == "editMessageText"]
+    assert len(edits) == 1 and edits[0]["message_id"] == 567
+    assert "Транскрипт готов" in edits[0]["text"] and "готово 1 из 1" in edits[0]["text"]
+    assert sum("SYNTHETIC_BRIEF" in str(p) for _, p in bot.sent) == 1

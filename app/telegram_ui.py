@@ -430,7 +430,7 @@ def base_card_view(s,user,state):
         lines.append('Сохраняем очередной файл. Запись звука продолжается.')
     if not stale and state.get('capture_health') in {'native_stopped','rotation_failed','ui_unavailable'}:
         lines.append('Ассистент остается во встрече. Запись требует проверки.')
-    if state.get('chat_control_available') is False:
+    if status not in TERMINAL and state.get('chat_control_available') is False:
         lines.append('Чат Телемоста не подтвержден. Для остановки используйте кнопку ниже.')
     if state.get('recording_complete') is False:lines.append('Неполная запись: часть встречи отсутствует.')
     if state.get('capture_health') in {'failed','delayed','unavailable'}:
@@ -620,6 +620,11 @@ def watch_cards(client):
                     for old_card in s.scalars(select(TelegramEvent).where(
                             TelegramEvent.card_id==sid, TelegramEvent.status=='pending')):
                         old_card.status='cancelled'
+                    # A posted progress card must not stay at "transcribing".
+                    # Keep the existing brief-only flow when no card was posted.
+                    if card.message_id and card.fingerprint != fp:
+                        emit(s,card.user_id,f'final-card:{sid}:{card.message_id}:{fp[:16]}',
+                             text,markup,card.message_id,sid,fp,'result_ready')
                     telegram_results.schedule(s,card.user_id,mid,sid=sid)
                     card.settled=True
                     continue

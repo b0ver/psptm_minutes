@@ -49,9 +49,28 @@ def cancel(cid, poll):
     )
     t = time.monotonic()
     cleanup()
-    need(proc.wait(timeout=4) != 0, "cancel_failed")
+    try:
+        exit_code = proc.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        exit_code = None
     reader.join(timeout=1)
-    need(not reader.is_alive() and all(v > 0 for _, v in samples), "cancel_failed")
+    final = samples.copy()
+    drained = not reader.is_alive()
+    valid = all(v > 0 for _, v in final)
+    write(
+        run / "cancel-result.json",
+        {
+            "exit_code": exit_code,
+            "reader_finished": drained,
+            "valid_stream": valid,
+            "samples": len(final),
+            "stop_ms": round((time.monotonic() - t) * 1000),
+        },
+    )
+    need(exit_code is not None, "cancel_timeout")
+    need(exit_code != 0, "cancel_client_success")
+    need(drained, "cancel_reader_pending")
+    need(valid, "cancel_invalid_tail")
     return {
         "stream_min": low,
         "stream_max": high,

@@ -198,7 +198,8 @@ def test_synthetic_request_is_identical_to_accepted_run():
     )
 
 
-def test_full_profile(profile, monkeypatch, client):
+@pytest.mark.parametrize("requested", [reports.DEFAULT_TYPES, ["tldr"]])
+def test_full_profile(profile, monkeypatch, client, requested):
     monkeypatch.setenv("DRAFT47_FULL", "1")
     seg = SEGMENTS + [
         {"start": 4130, "end": 4133, "text": "Последний раздел закрыт после проверки."}
@@ -222,9 +223,15 @@ def test_full_profile(profile, monkeypatch, client):
         s.add(m)
         s.flush()
         mid = m.id
-        reports.enqueue(s, m, reports.DEFAULT_TYPES)
+        reports.enqueue(s, m, requested)
     assert worker.process_one() and not worker.process_one()
     with Session.begin() as s:
+        from app.db import Action
+        action = s.scalars(select(Action).where(Action.meeting_id == mid)).one()
+        assert action.status == "draft" and action.evidence == TEXT
+        assert action.owner is None and action.due_on is None
+        assert action.text in s.scalar(select(MeetingReport.content).where(
+            MeetingReport.meeting_id == mid, MeetingReport.template_id == "action_items"))
         m = s.get(Meeting, mid)
         reports.enqueue(s, m, reports.DEFAULT_TYPES)
         assert reports.state(s, mid)["status"] == "ready"
