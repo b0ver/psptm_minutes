@@ -154,7 +154,11 @@ def format_draft(segments, result):
     actions.unverified_count = sum(r.get("kind") == "tasks" for r in result["review"])
 
     def section(title, rows):
-        return title + "\n" + "\n".join(f"• {r['text']} [#{r['s']}]" for r in rows)
+        warning = " · цитата повторяется, сверьте реплику"
+        return title + "\n" + "\n".join(
+            f"• {r['text']} [#{r['s']}]" + (warning if r.get("source", {}).get("repeated") else "")
+            for r in rows
+        )
 
     for name, title in (
         ("decisions", "Решения для подтверждения"),

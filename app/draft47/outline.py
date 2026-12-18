@@ -78,6 +78,8 @@ def render(segments, details):
             continue
         used.add(quote.casefold())
         clock = stamp({"s": link["first"]}, segments)
+        if link.get("repeated"):
+            clock += " · цитата повторяется, сверьте время"
         insights.append(f"{clean(row['text'])}\n{clock} · «{quote}»")
     if not insights:
         raise ValueError("unsupported_insights")

@@ -125,6 +125,8 @@ def draft(segments, result):
                             prev["evidence"] = " ".join(
                                 segments[j]["text"] for j in (prev["s"] - 1, row["s"] - 1)
                             )
+                            if row["source"].get("repeated"):
+                                prev["source"]["repeated"] = True
                             prev["source"]["last"] = row["s"]
                             previous = None
                             continue

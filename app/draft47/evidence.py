@@ -18,8 +18,16 @@ def locate(t, q, n):
     match = list(re.finditer(rx, text))
     if not match:
         return {"status": "missing"}
-    if len(match) > 1:
-        return {"status": "ambiguous"}
+    repeated = len(match) > 1
+    if repeated:
+        # A supplied turn may disambiguate a quote, never a global first hit.
+        if type(n) is not int or not 1 <= n <= len(t):
+            return {"status": "ambiguous"}
+        start = offsets[n - 1]
+        end = start + len(norm(t[n - 1]["text"]))
+        match = [h for h in match if start <= h.start() and h.end() <= end]
+        if len(match) != 1:
+            return {"status": "ambiguous"}
     h = match[0]
     a = bisect.bisect_right(offsets, h.start()) - 1
     b = bisect.bisect_right(offsets, h.end() - 1) - 1
@@ -27,4 +35,6 @@ def locate(t, q, n):
         return {"status": "long"}
     if any(not -0.5 <= t[j]["start"] - t[j - 1]["end"] <= 2 for j in range(a + 1, b + 1)):
         return {"status": "gap"}
+    if repeated:
+        return {"status": "same", "first": n, "last": n, "repeated": True}
     return {"status": "same" if a + 1 == n else "moved", "first": a + 1, "last": b + 1}
