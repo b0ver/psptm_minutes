@@ -88,6 +88,8 @@ def test_scoped_guard_keeps_other_services():
         assert "recorder_routes" in result and "pool.submit(ollama)" in result
         assert ("from meetings where" in result) == (not production)
         assert "from app.draft47.claim import probe" in result
+        assert "pool.submit(scope_check)" in result
+        assert "pool.submit(probe," not in result
     args[-1][0] = "not-a-valid-id"
     with pytest.raises(ValueError):
         scoped_guard(*args, True)

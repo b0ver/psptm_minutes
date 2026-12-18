@@ -35,8 +35,12 @@ def scoped_guard(template, cid, tag, digest, claim, production):
             del lines[index]
         template = "".join(lines)
     script = f"from app.draft47.claim import probe; print(int(not probe({tag!r},{digest!r},{claim!r})))"
+    # The standard probe formats errors via names.index(), even on success.
+    # The isolated worker ID is deliberately not a production service name.
     insert = (
-        "  jobs.append(pool.submit(probe," + repr(cid) + "," + repr(script) + "))\n"
+        "  def scope_check():\n"
+        f"   need(cmd('docker','exec',{cid!r},'python','-B','-c',{script!r})=='0','claim_lost')\n"
+        "  jobs.append(pool.submit(scope_check))\n"
     )
     require(template.count("  jobs.append(pool.submit(ollama))") == 1)
     return template.replace(
