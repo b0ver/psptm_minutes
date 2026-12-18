@@ -45,6 +45,7 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
         m.status, m.error_code = "processing", None
         m.attempts += 1
         meeting_id, filename, transcript = m.id, m.recording, m.transcript
+    drafting = False
     try:
         if not transcript:
             transcript = transcriber(DATA_DIR / "recordings" / filename)
@@ -54,7 +55,8 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
                 s.get(Meeting, meeting_id).transcript = transcript
         from app import draft47
         sections = None
-        if extractor is ai.extract and draft47.enabled():
+        drafting = extractor is ai.extract and draft47.enabled()
+        if drafting:
             minutes, candidates, sections = draft47.generate(transcript)
         else:
             minutes, candidates = extractor(transcript)
@@ -84,7 +86,7 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
             m = s.get(Meeting, meeting_id)
             m.error_code = code
             m.status = "queued" if retry and m.attempts < 3 else "failed"
-            reports.fail_upstream(s, m)
+            reports.fail_upstream(s, m, draft_failed=drafting or code == "invalid_draft_profile")
         log.warning("job=%s code=%s", meeting_id, code)
         if retry:
             time.sleep(10)

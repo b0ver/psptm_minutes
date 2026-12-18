@@ -12,6 +12,7 @@ from sqlalchemy import select
 from app.ai import ProcessingError, VerifiedActions
 from app.db import MeetingAnalysis, MeetingReport, now
 
+from . import outline
 from .draft import draft
 from .request import request
 
@@ -35,7 +36,9 @@ def exchange(payload):
     tag = secrets.token_hex(16)
     raw = json.dumps(payload, ensure_ascii=False).encode()
     digest = hashlib.sha256(raw).hexdigest()
-    pending, ready, tmp = [SPOOL / (tag + suffix) for suffix in (".request", ".reply", ".tmp")]
+    pending, ready, tmp = [
+        SPOOL / (tag + suffix) for suffix in (".request", ".reply", ".tmp")
+    ]
     try:
         tmp.write_bytes(raw)
         tmp.replace(pending)
@@ -65,21 +68,48 @@ def exchange(payload):
 def generate(segments):
     if not enabled():
         raise ProcessingError("invalid_draft_profile")
+    if os.getenv("DRAFT47_FULL") == "1":
+        return complete(segments)
     try:
         payload = request(segments)
         reply = exchange(payload)
-        tokens = reply["usage"]
-        if (
-            len(reply["choices"]) != 1
-            or reply["choices"][0]["finish_reason"] != "stop"
-            or not len(payload["messages"][0]["content"].encode()) // 7
-            < tokens["prompt_tokens"]
-            <= tokens["total_tokens"]
-            < MODEL["context"]
-        ):
-            raise ProcessingError("draft47_incomplete")
-        raw = json.loads(reply["choices"][0]["message"]["content"])
-        return format_draft(segments, draft(segments, raw))
+        return format_draft(
+            segments, draft(segments, parse(reply, payload["messages"][0]["content"]))
+        )
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
+        raise ProcessingError("draft47_invalid_output") from None
+
+
+def parse(reply, content):
+    tokens = reply["usage"]
+    if (
+        len(reply["choices"]) != 1
+        or reply["choices"][0]["finish_reason"] != "stop"
+        or not len(content.encode()) // 7
+        < tokens["prompt_tokens"]
+        <= tokens["total_tokens"]
+        < MODEL["context"]
+    ):
+        raise ProcessingError("draft47_incomplete")
+    return json.loads(reply["choices"][0]["message"]["content"])
+
+
+def complete(segments):
+    if not enabled():
+        raise ProcessingError("invalid_draft_profile")
+    try:
+        payload = outline.bundle(segments)
+        replies = exchange(payload)
+        text = payload["main"]["messages"][0]["content"]
+        raw = parse(replies["main"], text)
+        details = parse(
+            replies["outline"],
+            outline.GUIDE
+            + text[len(Path(__file__).with_name("prompt.txt").read_text()) :],
+        )
+        full, actions, sections = format_draft(segments, draft(segments, raw))
+        sections.update(outline.render(segments, details))
+        return full, actions, sections
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
         raise ProcessingError("draft47_invalid_output") from None
 
@@ -87,7 +117,8 @@ def generate(segments):
 def format_draft(segments, result):
     actions = VerifiedActions()
     topic = (
-        " ".join(x["text"] for x in result["summary"]) or "Недостаточно данных для краткого итога."
+        " ".join(x["text"] for x in result["summary"])
+        or "Недостаточно данных для краткого итога."
     )
     parts = ["Черновик · требуется проверка", topic]
     for row in result["tasks"]:
@@ -132,12 +163,20 @@ def format_draft(segments, result):
     brief = (
         topic
         + f"\nПоручений для проверки: {len(actions)}. Фрагментов о решениях для сверки: "
-        + str(len(result["decisions"]) + sum(x["kind"] == "decisions" for x in result["review"]))
+        + str(
+            len(result["decisions"])
+            + sum(x["kind"] == "decisions" for x in result["review"])
+        )
     )
     return (
         full,
         actions,
-        {"tldr": brief, "protocol": full, "meeting_notes": full, "action_items": task_text},
+        {
+            "tldr": brief,
+            "protocol": full,
+            "meeting_notes": full,
+            "action_items": task_text,
+        },
     )
 
 
@@ -147,11 +186,14 @@ def publish(session, meeting, sections):
     existing = {
         r.template_id: r
         for r in session.scalars(
-            select(MeetingReport).where(MeetingReport.meeting_id == meeting.id).with_for_update()
+            select(MeetingReport)
+            .where(MeetingReport.meeting_id == meeting.id)
+            .with_for_update()
         )
     }
     if (job and job.status == "processing") or any(
-        key in sections and row.status not in ("queued", "failed") for key, row in existing.items()
+        key in sections and row.status not in ("queued", "failed")
+        for key, row in existing.items()
     ):
         raise ProcessingError("draft47_report_conflict")
     for key, content in sections.items():
@@ -159,7 +201,12 @@ def publish(session, meeting, sections):
         if row is None:
             row = MeetingReport(meeting_id=meeting.id, template_id=key)
             session.add(row)
-        row.content, row.status, row.error_code, row.updated_at = content, "ready", None, now()
+        row.content, row.status, row.error_code, row.updated_at = (
+            content,
+            "ready",
+            None,
+            now(),
+        )
     if job and not any(r.status == "queued" for r in existing.values()):
         job.status, job.step, job.error_code = "ready", "done", None
         job.completed = job.total = len(sections)

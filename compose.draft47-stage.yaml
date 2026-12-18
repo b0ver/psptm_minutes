@@ -15,6 +15,7 @@ x-app: &app
     - ./config:/app/config:ro
     - ./tests/db-password:/run/stage-db:ro
     - ./scripts/ops/draft47_stage.py:/app/draft47_stage.py:ro
+    - ./scripts/ops/draft47_long.py:/app/draft47_long.py:ro
     - ./scripts/ops/draft47_telegram_stage.py:/app/draft47_telegram_stage.py:ro
     - ./scripts/ops/draft47_relay.py:/app/draft47_relay.py:ro
   environment: &env
@@ -55,3 +56,9 @@ services:
     environment:
       <<: *env
       MINUTES_DRAFT_PROFILE: ${STAGE_PROFILE:-legacy}
+      DRAFT47_FULL: ${DRAFT47_FULL:-0}
+  analysis-worker:
+    <<: *app
+    depends_on:
+      init: {condition: service_completed_successfully}
+    command: [python, -m, app.analysis_worker]

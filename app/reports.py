@@ -43,9 +43,9 @@ def selected_types(types):
     return list(dict.fromkeys(types))
 
 
-def fail_upstream(s, meeting):
+def fail_upstream(s, meeting, *, draft_failed=False):
     """Terminalize this meeting's waiting jobs only; never sweep historical rows."""
-    if meeting.status != 'failed' or meeting.transcript:
+    if meeting.status != 'failed' or (meeting.transcript and not draft_failed):
         return False
     job = s.scalar(select(MeetingAnalysis).where(
         MeetingAnalysis.meeting_id == meeting.id).with_for_update())

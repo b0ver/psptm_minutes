@@ -1,0 +1,14 @@
+# Restore the unmodified previous application from the image. Keep the same tmpfs database.
+x-original: &original
+  volumes: !override
+    - ./tests/db-password:/run/stage-db:ro
+    - ./scripts/ops/draft47_long.py:/app/draft47_long.py:ro
+services:
+  worker:
+    <<: *original
+    environment:
+      MINUTES_DRAFT_PROFILE: legacy
+      DRAFT47_FULL: "0"
+  api:
+    <<: *original
+  analysis-worker: *original

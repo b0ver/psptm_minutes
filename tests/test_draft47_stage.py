@@ -24,7 +24,10 @@ RESULT = {
     "tasks": [TASK],
     "decisions": [],
     "notes": [],
-    "summary": [{"s": 1, "text": "Проверка образцов."}, {"s": 1, "text": "Непроверенный вывод."}],
+    "summary": [
+        {"s": 1, "text": "Проверка образцов."},
+        {"s": 1, "text": "Непроверенный вывод."},
+    ],
 }
 
 
@@ -52,7 +55,9 @@ def test_disabled_and_fail_closed(monkeypatch):
         draft47.enabled()
 
 
-@pytest.mark.parametrize("bad", [None, "profile", "image", "weights", "request_sha256", "status", "tag"])
+@pytest.mark.parametrize(
+    "bad", [None, "profile", "image", "weights", "request_sha256", "status", "tag"]
+)
 def test_receipt_binding(profile, bad):
     with ThreadPoolExecutor(1) as pool:
         future = pool.submit(draft47.generate, SEGMENTS)
@@ -85,7 +90,9 @@ def test_receipt_binding(profile, bad):
 
 
 def test_worker_ui(profile, monkeypatch, client):
-    monkeypatch.setattr(draft47, "exchange", lambda _: reply(dict(RESULT, tasks=[TASK, TASK])))
+    monkeypatch.setattr(
+        draft47, "exchange", lambda _: reply(dict(RESULT, tasks=[TASK, TASK]))
+    )
     with Session.begin() as s:
         m = Meeting(title="Synthetic", recording="test", transcript=SEGMENTS)
         s.add(m)
@@ -101,16 +108,25 @@ def test_worker_ui(profile, monkeypatch, client):
     assert a["source_seconds"] == 12 and a["evidence"] == TEXT
     with Session() as s:
         assert not s.scalar(select(Outbox))
-        brief = s.scalar(select(MeetingReport).where(MeetingReport.template_id == "tldr"))
+        brief = s.scalar(
+            select(MeetingReport).where(MeetingReport.template_id == "tldr")
+        )
         assert "Непроверенный" not in brief.content
         assert "Проверка образцов" in brief.content
 
 
 def test_missing_source_and_advice(profile, monkeypatch):
     fake = dict(TASK, quote="совсем другое содержание")
-    decision = {"s": 1, "text": "Назначить встречу", "quote": TEXT, "accepted": "Принято"}
+    decision = {
+        "s": 1,
+        "text": "Назначить встречу",
+        "quote": TEXT,
+        "accepted": "Принято",
+    }
     monkeypatch.setattr(
-        draft47, "exchange", lambda _: reply(dict(RESULT, tasks=[fake], decisions=[decision]))
+        draft47,
+        "exchange",
+        lambda _: reply(dict(RESULT, tasks=[fake], decisions=[decision])),
     )
     full, actions, _ = draft47.generate(SEGMENTS)
     assert not actions and actions.unverified_count == 1
@@ -144,12 +160,13 @@ def test_request_and_response(profile, monkeypatch, owner, due, gap, count):
     answer = f"Да, {owner} передам образец {due}."
     segments = SEGMENTS + [{"start": 15 + gap, "end": 18 + gap, "text": answer}]
     promise = dict(TASK, s=2, basis="promise", owner=owner, due=due, quote=answer)
-    monkeypatch.setattr(draft47, "exchange", lambda _: reply(dict(RESULT, tasks=[TASK, promise])))
+    monkeypatch.setattr(
+        draft47, "exchange", lambda _: reply(dict(RESULT, tasks=[TASK, promise]))
+    )
     _, actions, sections = draft47.generate(segments)
     assert len(actions) == sections["action_items"].count(TASK["text"]) == count
     if count == 1:
         assert actions[0]["evidence"] == TEXT + " " + answer
-
 
 
 def test_exact_single_pass_instructions():
@@ -175,4 +192,114 @@ def test_synthetic_request_is_identical_to_accepted_run():
     from scripts.ops.draft47_stage import SEGMENTS as stage_segments
 
     payload = draft47.request(stage_segments)
-    assert hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest() == REQUEST
+    assert (
+        hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+        == REQUEST
+    )
+
+
+def test_full_profile(profile, monkeypatch, client):
+    monkeypatch.setenv("DRAFT47_FULL", "1")
+    seg = SEGMENTS + [
+        {"start": 4130, "end": 4133, "text": "Последний раздел закрыт после проверки."}
+    ]
+    detail = {
+        "chapters": [{"s": i, "title": str(i), "text": "Тема"} for i in (1, 2)],
+        "meanings": [
+            {"s": 1, "quote": seg[1]["text"], "text": "Наблюдение"},
+            {"s": 1, "quote": "Пять слов которых не было", "text": "Подмена"},
+        ],
+    }
+
+    def respond(payload):
+        assert payload["main"] == draft47.request(seg)
+        assert payload["segments"] == seg
+        return {"main": reply(), "outline": reply(detail)}
+
+    monkeypatch.setattr(draft47, "exchange", respond)
+    with Session.begin() as s:
+        m = Meeting(title="Synthetic", recording="test", transcript=seg)
+        s.add(m)
+        s.flush()
+        mid = m.id
+        reports.enqueue(s, m, reports.DEFAULT_TYPES)
+    assert worker.process_one() and not worker.process_one()
+    with Session.begin() as s:
+        m = s.get(Meeting, mid)
+        reports.enqueue(s, m, reports.DEFAULT_TYPES)
+        assert reports.state(s, mid)["status"] == "ready"
+        rows = {
+            r.template_id: r.content
+            for r in s.scalars(select(MeetingReport))
+            if r.status == "ready"
+        }
+        assert len({rows[t] for t in reports.DEFAULT_TYPES}) == 5
+        for key in ("chapters", "key_meanings"):
+            assert "01:08:50" in rows[key] and "Подмена" not in rows[key]
+        assert not s.scalar(select(Outbox))
+    assert len(client.get("/api/meetings/" + mid).json()["actions"]) == 1
+
+
+@pytest.mark.parametrize(
+    "bad", ["no_quote", "empty", "unknown", "duplicate", "truncated", "time"]
+)
+def test_full_profile_rejects_incomplete(profile, monkeypatch, bad):
+    monkeypatch.setenv("DRAFT47_FULL", "1")
+    chapter = {"s": 1, "title": "Образец", "text": "Тема"}
+    detail = {
+        "chapters": [chapter],
+        "meanings": [{"s": 1, "quote": TEXT, "text": "Наблюдение"}],
+    }
+    seg = [SEGMENTS[0].copy()]
+    if bad == "empty":
+        detail["chapters"] = []
+    if bad == "no_quote":
+        detail["meanings"][0]["quote"] = "Не было в разговоре"
+    if bad == "unknown":
+        chapter["s"] = 100
+    if bad == "duplicate":
+        detail["chapters"].append(chapter)
+    if bad == "time":
+        seg[0]["end"] = float("inf")
+    out = reply(detail)
+    if bad == "truncated":
+        out["choices"][0]["finish_reason"] = "length"
+    monkeypatch.setattr(
+        draft47, "exchange", lambda _: {"main": reply(), "outline": out}
+    )
+    with pytest.raises(ai.ProcessingError):
+        draft47.generate(seg)
+
+
+def test_no_legacy_fallback_after_bad_outline(profile, monkeypatch, client):
+    monkeypatch.setenv("DRAFT47_FULL", "1")
+    monkeypatch.setattr(
+        draft47, "exchange", lambda _: {"main": reply(), "outline": reply({})}
+    )
+    with Session.begin() as s:
+        m = Meeting(title="Synthetic", recording="test", transcript=SEGMENTS)
+        s.add(m)
+        s.flush()
+        mid = m.id
+        reports.enqueue(s, m, reports.DEFAULT_TYPES)
+    assert worker.process_one()
+    assert not reports.process_analysis_one(lambda: pytest.fail("legacy"))
+    result = client.get("/api/meetings/" + mid).json()
+    assert result["status"] == result["analysis"]["status"] == "failed"
+    assert all(r["status"] == "failed" for r in result["analysis"]["reports"])
+    assert not result["actions"]
+
+
+def test_compact_chapters_keep_all_topics():
+    segments = [
+        {"start": i * 5, "end": i * 5 + 3, "text": TEXT if not i else str(i)}
+        for i in range(22)
+    ]
+    chapters = [{"s": i + 1, "title": f"topic-{i}.", "text": "test"} for i in range(22)]
+    sections = draft47.outline.render(
+        segments,
+        {"chapters": chapters, "meanings": [{"s": 1, "text": "test", "quote": TEXT}]},
+    )
+    result = sections["chapters"]
+    assert len(result.split("\n\n")) == 13 and result.count("↳") == 10
+    assert all(result.count(c["title"]) == 1 for c in chapters)
