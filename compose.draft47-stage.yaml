@@ -1,0 +1,57 @@
+# Offline staging only. No published ports, external networks, persistent data or bot token.
+name: minutes-draft47-isolated
+x-app: &app
+  image: ${DRAFT47_STAGE_IMAGE:?verified local runtime image ID required}
+  pull_policy: never
+  read_only: true
+  tmpfs: ["/tmp:mode=1777,size=64m"]
+  network_mode: service:db
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1
+  mem_limit: 768m
+  volumes:
+    - ./app:/app/app:ro
+    - ./config:/app/config:ro
+    - ./tests/db-password:/run/stage-db:ro
+    - ./scripts/ops/draft47_stage.py:/app/draft47_stage.py:ro
+    - ./scripts/ops/draft47_telegram_stage.py:/app/draft47_telegram_stage.py:ro
+    - ./scripts/ops/draft47_relay.py:/app/draft47_relay.py:ro
+  environment: &env
+    DB_HOST: 127.0.0.1
+    DB_PASSWORD_FILE: /run/stage-db
+    DATA_DIR: /tmp/stage
+    TELEGRAM_ENABLED: '0'
+    MINUTES_ENV: staging
+  depends_on:
+    db: {condition: service_healthy}
+services:
+  db:
+    image: sha256:029660641a0cfc575b14f336ba448fb8a75fd595d42e1fa316b9fb4378742297
+    pull_policy: never
+    network_mode: none
+    environment: {POSTGRES_DB: minutes, POSTGRES_USER: minutes, POSTGRES_PASSWORD: test-only}
+    tmpfs: [/var/lib/postgresql/data]
+    cpus: 1
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U minutes -d minutes]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  init:
+    <<: *app
+    command: [python, -m, app.db]
+  api:
+    <<: *app
+    depends_on:
+      init: {condition: service_completed_successfully}
+    command: [uvicorn, app.api:app, --host, 127.0.0.1, --port, "8080", --no-access-log]
+  worker:
+    <<: *app
+    depends_on:
+      init: {condition: service_completed_successfully}
+    command: [python, -m, app.worker]
+    environment:
+      <<: *env
+      MINUTES_DRAFT_PROFILE: ${STAGE_PROFILE:-legacy}

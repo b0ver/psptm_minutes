@@ -1,0 +1,8 @@
+{
+  "profile":"minutes-draft-47",
+  "prompt_sha256":"3f68e3b896fa1c73fa90f618556e01cbb13b6f5c70028062caaad9afa4686306",
+  "model":"Qwen4-35B-A3B-UD-IQ4_XS",
+  "sha256":["9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832","419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"],
+  "lab_image_id":"sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
+  "context":49152,"reasoning":"off","temperature":0,"seed":17,"max_tokens":6144,"stream":false,"response_format":{"type":"json_object"}
+}

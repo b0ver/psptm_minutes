@@ -52,11 +52,20 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
                 raise ai.ProcessingError("empty_transcript")
             with Session.begin() as s:
                 s.get(Meeting, meeting_id).transcript = transcript
-        minutes, candidates = extractor(transcript)
+        from app import draft47
+        sections = None
+        if extractor is ai.extract and draft47.enabled():
+            minutes, candidates, sections = draft47.generate(transcript)
+        else:
+            minutes, candidates = extractor(transcript)
         if lock_connection is not None:
             lock_connection.execute(text("SELECT 1"))
         with Session.begin() as s:
-            m = s.get(Meeting, meeting_id)
+            m = s.get(Meeting, meeting_id, with_for_update=True)
+            if sections is not None:
+                if m.status != "processing" or m.transcript != transcript:
+                    raise ai.ProcessingError("draft47_source_changed")
+                draft47.publish(s, m, sections)
             for candidate in candidates:
                 action = Action(meeting_id=meeting_id, **candidate)
                 s.add(action)

@@ -1,0 +1,11 @@
+# Merge with compose.test.yaml when bridge IPAM is exhausted.
+services:
+  db:
+    networks: !reset []
+    network_mode: none
+  tests:
+    networks: !reset []
+    network_mode: service:db
+    environment:
+      DB_HOST: 127.0.0.1
+networks: !reset {}
