@@ -93,3 +93,41 @@ def test_scoped_guard_keeps_other_services():
     args[-1][0] = "not-a-valid-id"
     with pytest.raises(ValueError):
         scoped_guard(*args, True)
+
+
+def test_four_saved_transcripts_one_at_a_time(client, monkeypatch):
+    from app import worker
+    from app.ai import ProcessingError, VerifiedActions
+
+    monkeypatch.setenv("MINUTES_ENV", "production")
+    monkeypatch.setenv("MINUTES_DRAFT_PROFILE", draft47.PROFILE)
+    monkeypatch.setenv("DRAFT47_FULL", "1")
+    monkeypatch.setenv("DRAFT47_CLAIM", "v1")
+    calls = []
+
+    def generate(segments, claim):
+        with Session() as s:
+            assert admitted(s, claim)
+        calls.append(claim[0])
+        if len(calls) == 1:
+            raise ProcessingError("draft47_timeout")
+        return "test", VerifiedActions(), {t: t for t in reports.DEFAULT_TYPES}
+
+    monkeypatch.setattr(draft47, "generate", generate)
+    with Session.begin() as s:
+        for _ in range(4):
+            m = Meeting(title="test", recording="synthetic", transcript=DATA)
+            s.add(m)
+            s.flush()
+            reports.enqueue(s, m, reports.DEFAULT_TYPES)
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+        assert c.scalar(text("select pg_try_advisory_lock(90601008)"))
+        try:
+            for _ in range(8):
+                worker.process_one(lock_connection=c)
+        finally:
+            c.execute(text("select pg_advisory_unlock_all()"))
+    assert len(calls) == 5 and len(set(calls[1:])) == 4
+    with Session() as s:
+        assert s.query(MeetingReport).filter_by(status="ready").count() == 20
+        assert all(m.status == "ready" and m.attempts == 1 for m in s.query(Meeting))

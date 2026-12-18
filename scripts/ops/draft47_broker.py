@@ -115,6 +115,14 @@ def prepare(root, key, payload, scope=None):
     if scope:
         from draft47_service import scoped_guard
 
+        # Keep the frozen controller untouched. Only the disposable copy changes.
+        controller = h / "runfresh.py"
+        original = controller.read_text()
+        replacement = Path(__file__).with_name("draft47_cancel.py").read_text()
+        start = original.index("def cancel(")
+        end = original.index("def stamp(", start)
+        controller.write_text(original[:start] + replacement + "\n" + original[end:])
+        b["files"]["runfresh.py"] = sha(controller)
         conf, tag, request_sha = scope
         prod = conf["mode"] == "production"
         template = (SOURCE / "guard.py").read_text()

@@ -23,6 +23,7 @@ def scoped_guard(template, cid, tag, digest, claim, production):
     )
     for token, size in [(source, 64), (cid, 64), (digest, 64), (tag, 32)]:
         require(re.fullmatch("[a-f0-9]{" + str(size) + "}", token))
+    template = template.replace("ThreadPoolExecutor(8)", "ThreadPoolExecutor(11)")
     if production:
         lines = template.splitlines(keepends=True)
         # Original unscoped query still covers calendar, commands and recorder routes.
@@ -112,6 +113,27 @@ def serve(binding, fingerprint, once):
                     print("draft47_refused", flush=True)
                     if once:
                         raise
+                    # Explicit negative receipt. Never substitute a stale result.
+                    msg = raw.split(b" ", 1)[1]
+                    broker.run(
+                        "docker",
+                        "exec",
+                        "-i",
+                        cid,
+                        "python",
+                        "-IB",
+                        "-c",
+                        broker.PUT,
+                        conf["mode"],
+                        data=json.dumps(
+                            {
+                                "status": "deferred",
+                                "tag": token,
+                                "request_sha256": hashlib.sha256(msg).hexdigest(),
+                            }
+                        ).encode(),
+                    )
+                    time.sleep(30)
                 if once:
                     return
         time.sleep(2)

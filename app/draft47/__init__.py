@@ -59,6 +59,12 @@ def exchange(payload):
         if ready.stat().st_size > 2_000_000:
             raise ProcessingError("draft47_invalid_receipt")
         item = json.loads(ready.read_bytes())
+        if scoped() and item == {
+            "status": "deferred",
+            "tag": tag,
+            "request_sha256": digest,
+        }:
+            raise ProcessingError("draft47_defer")
         if (
             item["status"] != "verified"
             or item["profile"] != PROFILE

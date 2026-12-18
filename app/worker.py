@@ -38,8 +38,14 @@ def _transcribe_short(audio):
 
 
 def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=None):
+    from app import draft47
+    scoped = extractor is ai.extract and draft47.scoped() and os.getenv("MINUTES_DRAFT_PROFILE") == draft47.PROFILE
     with Session.begin() as s:
-        m = s.scalar(select(Meeting).where(Meeting.status == "queued").order_by(Meeting.created_at, Meeting.id).with_for_update(skip_locked=True).limit(1))
+        stmt = select(Meeting).where(Meeting.status == "queued")
+        if scoped:
+            # Transcribe new work before resuming this serial worker's saved drafts.
+            stmt = stmt.order_by(text("CASE WHEN error_code LIKE 'draft47_wait:%' THEN 1 ELSE 0 END"))
+        m = s.scalar(stmt.order_by(Meeting.created_at, Meeting.id).with_for_update(skip_locked=True).limit(1))
         if m is None:
             return False
         m.status, m.error_code = "processing", None
@@ -47,6 +53,7 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
         meeting_id, filename, transcript = m.id, m.recording, m.transcript
         attempt = m.attempts
     drafting = False
+    pid = None
     try:
         if not transcript:
             transcript = transcriber(DATA_DIR / "recordings" / filename)
@@ -54,7 +61,6 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
                 raise ai.ProcessingError("empty_transcript")
             with Session.begin() as s:
                 s.get(Meeting, meeting_id).transcript = transcript
-        from app import draft47
         sections = None
         drafting = extractor is ai.extract and draft47.enabled()
         if drafting:
@@ -63,7 +69,17 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
                 from app.draft47.claim import digest
                 if lock_connection is None:
                     raise ai.ProcessingError("draft47_missing_lock")
-                claim = [meeting_id, attempt, lock_connection.scalar(text("select pg_backend_pid()")), digest(transcript)]
+                pid = lock_connection.scalar(text("select pg_backend_pid()"))
+                claim = [meeting_id, attempt, pid, digest(transcript)]
+                with Session.begin() as s:
+                    # Only this worker can claim these stored transcripts. Rebind
+                    # its deferred rows after a restart under the same advisory lock.
+                    from app.draft47.claim import admitted
+                    s.execute(update(Meeting).where(Meeting.status == "queued",
+                        Meeting.error_code.startswith("draft47_wait:", autoescape=True),
+                        Meeting.error_code != f"draft47_wait:{pid}").values(error_code=f"draft47_wait:{pid}"))
+                    if not admitted(s,claim):
+                        raise ai.ProcessingError("draft47_defer")
             minutes, candidates, sections = draft47.generate(transcript, claim)
         else:
             minutes, candidates = extractor(transcript)
@@ -90,9 +106,15 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
             retry = e.response.status_code in (429, 502, 503, 504)
             code = "ollama_http_error"
         with Session.begin() as s:
-            m = s.get(Meeting, meeting_id)
+            m = s.get(Meeting, meeting_id, with_for_update=True)
             if m.attempts != attempt or m.status != "processing":
                 return True
+            if scoped and pid and code in ("draft47_defer","draft47_timeout"):
+                # No result was committed. Do not charge an admission refusal as
+                # a transcription failure or permit the legacy analyzer to race.
+                m.status, m.error_code = "queued", f"draft47_wait:{pid}"
+                m.attempts -= 1
+                return False
             m.error_code = code
             m.status = "queued" if retry and m.attempts < 3 else "failed"
             reports.fail_upstream(s, m, draft_failed=drafting or code == "invalid_draft_profile")
