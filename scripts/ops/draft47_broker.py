@@ -20,8 +20,9 @@ PROFILE = HERE / "app/draft47"
 SPOOL = """
 import os,sys,json,hashlib
 from pathlib import Path
-assert os.environ['MINUTES_ENV']=='staging' and os.environ['DRAFT47_FULL']=='1'
-assert os.environ['DB_HOST']=='127.0.0.1' and os.environ['TELEGRAM_ENABLED']=='0'
+mode=sys.argv[1] if len(sys.argv)>1 else 'staging'
+assert mode in ('staging','production') and os.environ['MINUTES_ENV']==mode and os.environ['DRAFT47_FULL']=='1'
+if mode=='staging':assert os.environ['DB_HOST']=='127.0.0.1' and os.environ['TELEGRAM_ENABLED']=='0'
 p=Path('/tmp/draft47-stage')
 files=list(p.glob('*.request'))
 """
@@ -72,7 +73,7 @@ def run(*args, data=None, timeout=15):
     ).stdout
 
 
-def prepare(root, key, payload):
+def prepare(root, key, payload, scope=None):
     launch = SOURCE / "launch-stg47a.py"
     need(
         sha(launch)
@@ -111,6 +112,26 @@ def prepare(root, key, payload):
     for name in ["guard_rc1.py", "runfresh.py", "sequence20.py"]:
         shutil.copyfile(OLD / name, h / name)
     shutil.copyfile(SOURCE / "guard.py", root / "guard.py")
+    if scope:
+        from draft47_service import scoped_guard
+
+        conf, tag, request_sha = scope
+        prod = conf["mode"] == "production"
+        template = (SOURCE / "guard.py").read_text()
+        if prod:
+            b["binding"] = conf["binding"]
+            # Separate deployed service lifetime. A single generation remains bounded.
+            template = (
+                template[: template.index("def window(now):")]
+                + "def window(now): return 1200\n"
+                + template[template.index("prefix=") :]
+            )
+        guard = scoped_guard(
+            template, conf["worker"], tag, request_sha, payload["claim"], prod
+        )
+        for dest in (root / "guard.py", h / "guard_rc1.py"):
+            dest.write_text(guard)
+        b["files"]["guard_rc1.py"] = sha(root / "guard.py")
     save(root / "expected.json", b)
     save(h / "eval-only.json", [payload["segments"]])
     digest = sha(h / "eval-only.json")
@@ -215,13 +236,22 @@ def main(cid):
         if raw:
             break
         time.sleep(1)
+    handle(cid, raw)
+
+
+def handle(cid, raw, conf=None):
     tag, msg = raw.split(b" ", 1)
     tag = tag.decode()
     need(re.fullmatch("[0-9a-f]{32}", tag))
     root = LAB / ("live47-" + tag)
     root.mkdir()
     key = "auto" + tag[:16]
-    driver, pin = prepare(root, key, json.loads(msg))
+    driver, pin = prepare(
+        root,
+        key,
+        json.loads(msg),
+        (conf, tag, hashlib.sha256(msg).hexdigest()) if conf else None,
+    )
     print("prepared", key, flush=True)
     need(
         run("/usr/bin/python3", "-B", str(root / "guard.py")).split()[0] == b"probe_ok"
@@ -279,6 +309,7 @@ def main(cid):
         "-IB",
         "-c",
         PUT,
+        conf["mode"] if conf else "staging",
         data=json.dumps(item, ensure_ascii=False).encode(),
     )
     print("delivered_ms", read(h / "receipt.json")["ms"])

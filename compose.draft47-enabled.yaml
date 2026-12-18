@@ -1,0 +1,8 @@
+# Apply only with a validated service binding, never to the transcription-only fallback.
+services:
+  worker:
+    environment:
+      MINUTES_ENV: production
+      MINUTES_DRAFT_PROFILE: minutes-draft-47
+      DRAFT47_FULL: "1"
+      DRAFT47_CLAIM: v1

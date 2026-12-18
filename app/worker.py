@@ -45,6 +45,7 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
         m.status, m.error_code = "processing", None
         m.attempts += 1
         meeting_id, filename, transcript = m.id, m.recording, m.transcript
+        attempt = m.attempts
     drafting = False
     try:
         if not transcript:
@@ -57,7 +58,13 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
         sections = None
         drafting = extractor is ai.extract and draft47.enabled()
         if drafting:
-            minutes, candidates, sections = draft47.generate(transcript)
+            claim = None
+            if draft47.scoped():
+                from app.draft47.claim import digest
+                if lock_connection is None:
+                    raise ai.ProcessingError("draft47_missing_lock")
+                claim = [meeting_id, attempt, lock_connection.scalar(text("select pg_backend_pid()")), digest(transcript)]
+            minutes, candidates, sections = draft47.generate(transcript, claim)
         else:
             minutes, candidates = extractor(transcript)
         if lock_connection is not None:
@@ -65,7 +72,7 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
         with Session.begin() as s:
             m = s.get(Meeting, meeting_id, with_for_update=True)
             if sections is not None:
-                if m.status != "processing" or m.transcript != transcript:
+                if m.status != "processing" or m.attempts != attempt or m.transcript != transcript:
                     raise ai.ProcessingError("draft47_source_changed")
                 draft47.publish(s, m, sections)
             for candidate in candidates:
@@ -84,6 +91,8 @@ def process_one(transcriber=transcribe, extractor=ai.extract, lock_connection=No
             code = "ollama_http_error"
         with Session.begin() as s:
             m = s.get(Meeting, meeting_id)
+            if m.attempts != attempt or m.status != "processing":
+                return True
             m.error_code = code
             m.status = "queued" if retry and m.attempts < 3 else "failed"
             reports.fail_upstream(s, m, draft_failed=drafting or code == "invalid_draft_profile")

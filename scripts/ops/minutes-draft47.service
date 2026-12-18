@@ -1,0 +1,14 @@
+[Unit]
+Description=Minutes guarded report processing for a pinned worker
+[Service]
+Type=simple
+WorkingDirectory=/mnt/models/psptm-minutes-lab/svet47-stage-1218/current
+EnvironmentFile=%h/.config/minutes-draft47/binding.env
+ExecStart=/usr/bin/python3 -IB scripts/ops/draft47_service.py %h/.config/minutes-draft47/binding.json ${BINDING_SHA256}
+UMask=0077
+LimitCORE=0
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

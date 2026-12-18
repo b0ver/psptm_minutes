@@ -1,0 +1,27 @@
+# Overlay for isolated acceptance. No application source mounts.
+x-rc: &rc
+  image: ${RELEASE_RUNTIME:?}
+  volumes: !override
+    - ./tests/db-password:/run/stage-db:ro
+    - ./scripts/ops/draft47_long.py:/app/draft47_long.py:ro
+services:
+  init: *rc
+  api: *rc
+  analysis-worker: *rc
+  worker:
+    <<: *rc
+    image: ${RELEASE_GPU:?}
+    environment:
+      DRAFT47_CLAIM: v1
+      NVIDIA_VISIBLE_DEVICES: void
+  recorder:
+    image: ${RELEASE_TELEMOST:?}
+    pull_policy: never
+    network_mode: none
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,size=256m","/data/telemost:uid=10001,gid=10001"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 1
+    command: [python, recording_controls_probe.py]

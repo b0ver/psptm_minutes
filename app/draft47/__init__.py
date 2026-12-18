@@ -1,4 +1,4 @@
-"""Opt-in staging profile. One verified result per meeting; no external endpoint."""
+"""Opt-in guarded profile. One verified result per meeting; no external endpoint."""
 
 import hashlib
 import json
@@ -21,11 +21,18 @@ MODEL = json.loads(Path(__file__).with_name("model.json").read_text())
 SPOOL = Path("/tmp/draft47-stage")
 
 
+def scoped():
+    return os.getenv("DRAFT47_CLAIM") == "v1" and os.getenv("DRAFT47_FULL") == "1"
+
+
 def enabled():
     name = os.getenv("MINUTES_DRAFT_PROFILE", "legacy")
     if name == "legacy":
         return False
-    if name != PROFILE or os.getenv("MINUTES_ENV") != "staging":
+    if name != PROFILE or not (
+        os.getenv("MINUTES_ENV") == "staging"
+        or (os.getenv("MINUTES_ENV") == "production" and scoped())
+    ):
         raise ProcessingError("invalid_draft_profile")
     return True
 
@@ -40,6 +47,8 @@ def exchange(payload):
         SPOOL / (tag + suffix) for suffix in (".request", ".reply", ".tmp")
     ]
     try:
+        if len(raw) > 2_000_000:
+            raise ProcessingError("draft47_input_too_large")
         tmp.write_bytes(raw)
         tmp.replace(pending)
         end = time.monotonic() + 600
@@ -65,11 +74,11 @@ def exchange(payload):
             path.unlink(missing_ok=True)
 
 
-def generate(segments):
+def generate(segments, claim=None):
     if not enabled():
         raise ProcessingError("invalid_draft_profile")
     if os.getenv("DRAFT47_FULL") == "1":
-        return complete(segments)
+        return complete(segments, claim)
     try:
         payload = request(segments)
         reply = exchange(payload)
@@ -94,11 +103,15 @@ def parse(reply, content):
     return json.loads(reply["choices"][0]["message"]["content"])
 
 
-def complete(segments):
+def complete(segments, claim=None):
     if not enabled():
         raise ProcessingError("invalid_draft_profile")
     try:
         payload = outline.bundle(segments)
+        if scoped():
+            if not claim:
+                raise ProcessingError("draft47_missing_claim")
+            payload["claim"] = claim
         replies = exchange(payload)
         text = payload["main"]["messages"][0]["content"]
         raw = parse(replies["main"], text)
